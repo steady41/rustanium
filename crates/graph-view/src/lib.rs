@@ -122,7 +122,9 @@ impl ForceLayout {
         Self {
             positions: (0..n).map(|i| seed_position(i, n)).collect(),
             velocities: vec![(0.0, 0.0); n],
-            max_force: f32::INFINITY,
+            // Empty layout is trivially settled (matches Default); a
+            // seeded non-empty layout needs a confirming tick.
+            max_force: if n == 0 { 0.0 } else { f32::INFINITY },
         }
     }
 
@@ -235,6 +237,11 @@ impl ForceLayout {
         if idx < self.positions.len() {
             self.positions[idx] = pos;
             self.velocities[idx] = (0.0, 0.0);
+            // Invalidate the settled verdict: the teleport may have
+            // moved the node far from equilibrium, so the next
+            // `settled()` check must wait for one confirming tick
+            // (otherwise a tick-while-!settled() caller never resumes).
+            self.max_force = f32::INFINITY;
         }
     }
 }
@@ -352,6 +359,36 @@ mod tests {
         assert!(l.settled(), "single node should settle at the origin");
         let p = l.positions()[0];
         assert!(p.0.abs() < 1.0 && p.1.abs() < 1.0, "got {p:?}");
+    }
+
+    #[test]
+    fn set_position_invalidates_settled() {
+        // Regression (wave-2 audit): teleporting a settled layout's node
+        // must clear the settled verdict until a confirming tick,
+        // because max_force would otherwise be stale from before the move.
+        let d = data(2, &[(0, 1)]);
+        let mut l = ForceLayout::new(&d);
+        let mut ticks = 0;
+        while !l.settled() && ticks < 2_000 {
+            l.tick(&d);
+            ticks += 1;
+        }
+        assert!(l.settled(), "not settled after {ticks} ticks");
+        l.set_position(0, (500.0, 0.0));
+        assert!(!l.settled(), "teleport must invalidate settled verdict");
+    }
+
+    #[test]
+    fn empty_layout_is_settled_immediately() {
+        // new(&empty) must agree with Default: settled from the start,
+        // no confirming tick needed (nothing to simulate).
+        let empty = GraphData::default();
+        assert!(ForceLayout::new(&empty).settled());
+        assert!(ForceLayout::default().settled());
+        assert_eq!(
+            ForceLayout::new(&empty).settled(),
+            ForceLayout::default().settled()
+        );
     }
 
     #[test]
