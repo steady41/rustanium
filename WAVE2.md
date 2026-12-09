@@ -33,7 +33,7 @@ Runs (all on `main`, all **success**, jobs `build`):
 | https://github.com/steady41/rustanium/actions/runs/48402280167 | `5da3c1b` initial assembly | success | 8m52s |
 | https://github.com/steady41/rustanium/actions/runs/48404068276 | `7b606b2` audit fixes + CI tweaks | success | 1m24s (rust-cache) |
 | https://github.com/steady41/rustanium/actions/runs/48404500176 | `4709fc5` commit Cargo.lock | success | 3m38s |
-| docs commit adding this file | this commit | see Actions tab for the latest run on `main` | — |
+| https://github.com/steady41/rustanium/actions/runs/48405298988 | `6a72813` add this report | success | 1m58s |
 
 Zero fix pushes were needed for compilation: the first CI run on the
 faithfully-copied sources was already green. Later pushes were the
@@ -154,3 +154,33 @@ the identical binary).
   warning only, no action taken this wave.
 - `iced` "default features ON" means the wgpu+tiny-skia fallback
   renderer, not pure wgpu (audit note) — no functional impact found.
+
+## PAUSED — resume state (orchestrator freeze, wave 2a complete)
+
+Written at freeze time. Wave-2a scope is **complete and green**;
+nothing in this wave remains outstanding.
+
+- HEAD when this note was written: `6a72813` ("wave2: add WAVE2
+  integration report"), pushed — local `main` == `origin/main`,
+  working tree clean. This pause note itself is committed on top of
+  `6a72813` and pushed as the final action before stopping, so after
+  the push HEAD is that docs-only commit (`git log --oneline -1` to
+  confirm); it triggered one more CI run on `main` that was
+  deliberately not watched.
+- Latest watched CI run: **48405298988 — success** (build 1m58s,
+  https://github.com/steady41/rustanium/actions/runs/48405298988).
+  Prior runs: 48402280167, 48404068276, 48404500176 — all success.
+- Done: workspace assembled at `~/Documents/notes` (6 crates,
+  unified workspace iced spec), private repo
+  https://github.com/steady41/rustanium pushed, CI green ×4,
+  graph audit fixes + 2 regression tests in, `Cargo.lock` committed,
+  artifact `rustanium-linux-x64` (7-day retention) uploading,
+  concurrency cancel-in-progress on. 52 tests pass (see counts above).
+- Remains in wave-2a scope: **nothing**.
+- Not started (wave 2b, only on orchestrator order): vault wiring into
+  the app shell, real editor in the center pane, computed
+  backlinks/outline/tags, switcher UI, embedding demo-editor/demo-graph.
+- Exact first step on resume:
+  `cd ~/Documents/notes && git log --oneline -5 && gh run list --limit 3`
+  then confirm the pause-note commit's CI run is green before any
+  wave-2b work. Still no local cargo — CI only.
