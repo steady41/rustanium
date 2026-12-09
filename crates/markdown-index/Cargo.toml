@@ -1,0 +1,8 @@
+[package]
+name = "markdown-index"
+version = "0.1.0"
+edition = "2021"
+description = "Parse one markdown note into links/tags/headings and maintain an in-memory vault index. No IO, no dependencies."
+license = "MIT OR Apache-2.0"
+
+[dependencies]

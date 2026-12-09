@@ -1,0 +1,19 @@
+[package]
+name = "graph-view"
+version = "0.1.0"
+edition = "2021"
+description = "Force-directed graph layout + iced canvas demo (standalone)"
+license = "MIT"
+
+[lib]
+name = "graph_view"
+path = "src/lib.rs"
+
+[[bin]]
+name = "demo-graph"
+path = "src/main.rs"
+
+[dependencies]
+# Workspace iced provides the "canvas" feature (gates `widget::canvas`)
+# and "smol" (the `iced::time::every` executor backend, no tokio).
+iced.workspace = true

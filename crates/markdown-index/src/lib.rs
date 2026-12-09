@@ -1,0 +1,848 @@
+//! Parse one markdown note's text into links/tags/headings and maintain an
+//! in-memory index over a vault. No file IO, no dependencies: the caller feeds
+//! strings in and keeps the resulting [`ParsedNote`]s around if it wants them.
+//!
+//! # Parsing ([`parse_note`])
+//!
+//! Extracted, in order of appearance (tags/headings in document order):
+//!
+//! * Wikilinks `[[Target]]`, `[[Target|Alias]]`, `[[Target#Heading]]`,
+//!   `[[Target#Heading|Alias]]` and embeds `![[target]]` (`embed = true`).
+//! * Markdown links `[text](path.md)`: `target = path`, `alias = text`.
+//!   External links (`http://`, `https://`, any `scheme://`, `mailto:`, ...),
+//!   pure anchors (`#Heading`), and targets with a non-`.md` extension
+//!   (`pic.png`, `page.html`) are skipped. Extensionless paths (`folder/note`,
+//!   `note#Heading`) are treated as note paths and kept. A fragment in the
+//!   target is split into [`RawLink::heading`].
+//! * Tags `#tag`, `#nested/tag`: the `#` must be at line start or preceded by
+//!   whitespace, the first tag char must be a letter (Unicode alphabetic,
+//!   which includes CJK), `_`, and later chars may also be digits, `-`, `/`.
+//!   Tags are kept as written but de-duplicated case-insensitively, keeping
+//!   the first form seen in the note.
+//! * ATX headings `# Title` .. `###### Title` (`#` followed by space/tab/EOL;
+//!   trailing closing `#`s stripped). Empty headings are skipped.
+//! * Frontmatter: if the text starts with a `---` block closed by `---`/`...`,
+//!   only a simple `tags:` key is read — inline (`tags: [a, b]`, also plain
+//!   comma/space lists) and dash list items. Other fields are ignored. The
+//!   frontmatter block itself is not scanned for links/tags/headings.
+//!
+//! Ignored regions: fenced code blocks (a line whose trimmed start begins with
+//! <code>```</code> or `~~~` toggles the fence) and inline code spans on the
+//! same line (`` `...` ``, unmatched backtick run makes the rest of the line
+//! code). An unclosed fence makes the rest of the note code.
+//!
+//! Limits (best effort, by design): no indented-code-block handling, no
+//! multi-line inline code, no reference-style links `[t][r]`, no setext
+//! headings, no HTML, no escape handling (`\[`, `\#`, ...), no URL-decoding.
+//! Markdown-link targets may not contain `)` or nested brackets.
+//!
+//! # Index ([`Index`])
+//!
+//! Internal representation: a `BTreeSet<NoteId>` of registered ids plus a
+//! `HashMap<NoteId, ParsedNote>` of the last upserted parse per id. Queries
+//! (`outgoing`, `backlinks`, `all_tags`, ...) are computed on demand from
+//! that map, so `upsert`/`remove` can never leave stale reverse links behind.
+//! Vaults for a notes app UI are small enough that this simplicity wins.
+//!
+//! Resolution (`resolve`): the heading/fragment part (`#...`) is ignored.
+//! A leading `./` or `/` is stripped and a trailing `.md` (any case) is
+//! optional. Matching is case-sensitive against the registered ids (also
+//! stripped of `.md`): first an exact full-path match, then the last path
+//! segment (basename) if it matches exactly one note. Ambiguous or unmatched
+//! basenames yield `None`. An empty note part (`[[#Heading]]`) resolves to
+//! the source note itself, if registered. `upsert` registers the id;
+//! `register` registers an id without a parsed note.
+//!
+//! Tags in the index are grouped case-insensitively (matching
+//! `notes_with_tag`), with the display form taken from the first note in
+//! sorted-id order; `all_tags` is sorted by the lowercased tag.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// "folder/note.md" style relative path identifying a note in the vault.
+pub type NoteId = String;
+
+/// One outgoing link/embed found in a note, unresolved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawLink {
+    /// Note part as written (may still carry `.md` for markdown links,
+    /// may be an asset name for embeds such as `image.png`, may be empty
+    /// for a same-note `[[#Heading]]` link).
+    pub target: String,
+    /// `[[Target|Alias]]` alias, or the text of a markdown link.
+    pub alias: Option<String>,
+    /// Fragment after `#` in the target, if any.
+    pub heading: Option<String>,
+    /// `true` for `![[...]]` (and `![text](...)`) embeds.
+    pub embed: bool,
+}
+
+/// Everything extracted from one note by [`parse_note`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParsedNote {
+    pub links: Vec<RawLink>,
+    pub tags: Vec<String>,
+    pub headings: Vec<String>,
+}
+
+/// Parse one markdown note's text. See the crate docs for rules and limits.
+pub fn parse_note(text: &str) -> ParsedNote {
+    let (mut tags, body) = split_frontmatter(text);
+    let mut links = Vec::new();
+    let mut headings = Vec::new();
+    let mut in_fence = false;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(title) = parse_heading(line) {
+            headings.push(title);
+        }
+        scan_line(line, &mut links, &mut tags);
+    }
+    ParsedNote {
+        links,
+        tags,
+        headings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frontmatter
+// ---------------------------------------------------------------------------
+
+/// Returns (tags, body). No/unterminated frontmatter -> ([], whole text).
+fn split_frontmatter(text: &str) -> (Vec<String>, &str) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if lines.first().map(|l| l.trim()) != Some("---") {
+        return (Vec::new(), text);
+    }
+    let Some(close) = lines[1..]
+        .iter()
+        .position(|l| matches!(l.trim(), "---" | "..."))
+        .map(|p| p + 1)
+    else {
+        return (Vec::new(), text); // unterminated: treat everything as body
+    };
+    let mut tags = Vec::new();
+    let mut in_tags_list = false;
+    for raw in &lines[1..close] {
+        let line = raw.trim_end_matches(['\n', '\r']);
+        let trimmed = line.trim_start();
+        if has_tags_key(trimmed) {
+            in_tags_list = true;
+            let rest = trimmed[5..].trim();
+            if !rest.is_empty() {
+                parse_inline_tag_list(rest, &mut tags);
+            }
+        } else if in_tags_list && is_dash_item(trimmed) {
+            let item = trimmed[1..].trim();
+            let item = item.split_whitespace().next().unwrap_or("");
+            push_tag(&mut tags, clean_tag_token(item));
+        } else if !trimmed.is_empty()
+            && !line.starts_with(|c: char| c.is_whitespace())
+            && !trimmed.starts_with('-')
+        {
+            in_tags_list = false; // a new top-level key ends the dash list
+        }
+    }
+    let body_start: usize = lines[..=close].iter().map(|l| l.len()).sum();
+    (tags, &text[body_start..])
+}
+
+fn has_tags_key(s: &str) -> bool {
+    // Byte-wise: slicing at 5 could panic on a multibyte char boundary.
+    s.as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"tags:"))
+}
+
+fn is_dash_item(s: &str) -> bool {
+    s == "-" || s.starts_with("- ") || s.starts_with("-\t")
+}
+
+/// `[a, b]` or a plain comma/space list; surrounding quotes/`#` stripped.
+fn parse_inline_tag_list(rest: &str, tags: &mut Vec<String>) {
+    if let Some(inner) = rest
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .or_else(|| {
+            rest.strip_prefix('[')
+                .and_then(|r| r.find(']').map(|i| &r[..i]))
+        })
+    {
+        for part in inner.split(',') {
+            push_tag(tags, clean_tag_token(part.trim()));
+        }
+    } else if rest.contains(',') {
+        for part in rest.split(',') {
+            push_tag(tags, clean_tag_token(part.trim()));
+        }
+    } else {
+        for part in rest.split_whitespace() {
+            push_tag(tags, clean_tag_token(part));
+        }
+    }
+}
+
+fn clean_tag_token(s: &str) -> &str {
+    let s = s.trim().trim_start_matches('#');
+    s.trim_matches(|c| c == '"' || c == '\'')
+}
+
+/// De-duplicate case-insensitively (Unicode lowercase), keep first form.
+fn push_tag(tags: &mut Vec<String>, tag: &str) {
+    let tag = tag.trim();
+    if tag.is_empty() {
+        return;
+    }
+    let lower = tag.to_lowercase();
+    if !tags.iter().any(|t| t.to_lowercase() == lower) {
+        tags.push(tag.to_string());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headings, inline scanning
+// ---------------------------------------------------------------------------
+
+fn parse_heading(line: &str) -> Option<String> {
+    let s = line.trim_start();
+    let hashes = s.chars().take_while(|&c| c == '#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = &s[hashes..];
+    if rest.is_empty() {
+        return None; // bare "#" - empty heading, skipped
+    }
+    if !rest.starts_with(|c: char| c.is_whitespace()) {
+        return None; // "#tag" is a tag, not a heading
+    }
+    let mut title = rest.trim();
+    // Strip an ATX closing sequence: "## Title ##" -> "Title".
+    if title.ends_with('#') {
+        let stripped = title.trim_end_matches('#');
+        if stripped.is_empty() {
+            return None;
+        }
+        if stripped.ends_with(|c: char| c.is_whitespace()) {
+            title = stripped.trim_end();
+        }
+    }
+    if title.is_empty() {
+        None
+    } else {
+        Some(title.to_string())
+    }
+}
+
+/// Byte offset of a closing backtick run of exactly `run_len`, if present.
+fn find_code_close(s: &str, run_len: usize) -> Option<usize> {
+    let mut i = 0;
+    while i < s.len() {
+        if s[i..].starts_with('`') {
+            let run = s[i..].chars().take_while(|&c| c == '`').count();
+            if run == run_len {
+                return Some(i);
+            }
+            i += run;
+        } else {
+            i += s[i..].chars().next().unwrap().len_utf8();
+        }
+    }
+    None
+}
+
+fn scan_line(line: &str, links: &mut Vec<RawLink>, tags: &mut Vec<String>) {
+    let mut i = 0;
+    while i < line.len() {
+        let rest = &line[i..];
+        let ch = rest.chars().next().unwrap();
+
+        if ch == '`' {
+            let run = rest.chars().take_while(|&c| c == '`').count();
+            match find_code_close(&rest[run..], run) {
+                Some(close) => i += run + close + run,
+                None => break, // unmatched backtick: rest of line is code
+            }
+            continue;
+        }
+
+        if let Some(inner) = rest.strip_prefix("![[") {
+            if let Some(close) = inner.find("]]") {
+                links.push(parse_wikilink(&inner[..close], true));
+                i += 3 + close + 2;
+                continue;
+            }
+        } else if let Some(inner) = rest.strip_prefix("[[") {
+            if let Some(close) = inner.find("]]") {
+                links.push(parse_wikilink(&inner[..close], false));
+                i += 2 + close + 2;
+                continue;
+            }
+        }
+
+        let md_embed = ch == '!' && rest[1..].starts_with('[');
+        if ch == '[' || md_embed {
+            let bracket = if md_embed { i + 1 } else { i };
+            if let Some((link, end)) = try_markdown_link(line, bracket, md_embed) {
+                if let Some(link) = link {
+                    links.push(link);
+                }
+                i = end;
+                continue;
+            }
+        }
+
+        if ch == '#' {
+            let prev_ok =
+                i == 0 || line[..i].chars().last().is_some_and(|c| c.is_whitespace());
+            if prev_ok {
+                if let Some((tag, end)) = parse_tag_at(line, i) {
+                    push_tag(tags, &tag);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        i += ch.len_utf8();
+    }
+}
+
+fn parse_wikilink(inner: &str, embed: bool) -> RawLink {
+    let (before_alias, alias) = match inner.split_once('|') {
+        Some((target, alias)) => {
+            let alias = alias.trim();
+            (target, (!alias.is_empty()).then(|| alias.to_string()))
+        }
+        None => (inner, None),
+    };
+    let (target, heading) = match before_alias.split_once('#') {
+        Some((target, heading)) => {
+            let heading = heading.trim();
+            (target, (!heading.is_empty()).then(|| heading.to_string()))
+        }
+        None => (before_alias, None),
+    };
+    RawLink {
+        target: target.trim().to_string(),
+        alias,
+        heading,
+        embed,
+    }
+}
+
+/// Parses `[text](target)` at `bracket` (index of `[`).
+/// Returns the link (or `None` if skipped as a non-note link) and end index.
+fn try_markdown_link(
+    line: &str,
+    bracket: usize,
+    embed: bool,
+) -> Option<(Option<RawLink>, usize)> {
+    let after = &line[bracket + 1..];
+    let close_bracket = after.find(']')?;
+    let text = &after[..close_bracket];
+    let rest = &after[close_bracket + 1..];
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let close_paren = rest.find(')')?;
+    let end = bracket + 1 + close_bracket + 1 + close_paren + 1;
+    let raw = rest[1..close_paren].trim();
+    // `<target>` form, else first whitespace-delimited token (drops "title").
+    let token: &str = if let Some(inner) = raw
+        .strip_prefix('<')
+        .and_then(|r| r.find('>').map(|i| &r[..i]))
+    {
+        inner
+    } else {
+        raw.split_whitespace().next().unwrap_or("")
+    };
+
+    let skip = token.is_empty()
+        || token.starts_with('#')
+        || token.starts_with("//")
+        || token.contains("://")
+        || token
+            .split(':')
+            .next()
+            .is_some_and(|p| !p.is_empty())
+            && looks_like_scheme(token);
+    if skip {
+        return Some((None, end));
+    }
+    let (note_part, heading) = match token.split_once('#') {
+        Some((n, h)) => (n, (!h.is_empty()).then(|| h.to_string())),
+        None => (token, None),
+    };
+    if note_part.is_empty() || !is_note_path(note_part) {
+        return Some((None, end));
+    }
+    Some((
+        Some(RawLink {
+            target: note_part.to_string(),
+            alias: (!text.is_empty()).then(|| text.to_string()),
+            heading,
+            embed,
+        }),
+        end,
+    ))
+}
+
+fn looks_like_scheme(token: &str) -> bool {
+    // `mailto:x`, `tel:x`, ... : scheme before ':' is letters/digits/+/-/. and
+    // comes before any '/', but a bare `folder/note:x` is not a scheme.
+    let Some((scheme, _)) = token.split_once(':') else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        && !token[..scheme.len()].contains('/')
+}
+
+/// Note-path test for markdown link targets: `.md`, or no extension at all.
+fn is_note_path(note_part: &str) -> bool {
+    if strip_md_suffix(note_part) != note_part {
+        return true;
+    }
+    let last = note_part.rsplit('/').next().unwrap_or(note_part);
+    !last.contains('.')
+}
+
+/// Parses a tag at `i` (index of `#`). Returns tag (without `#`) and end index.
+fn parse_tag_at(line: &str, i: usize) -> Option<(String, usize)> {
+    let rest = &line[i + 1..];
+    let first = rest.chars().next()?;
+    if !(first.is_alphabetic() || first == '_') {
+        return None;
+    }
+    let mut end = first.len_utf8();
+    for c in rest[first.len_utf8()..].chars() {
+        if c.is_alphanumeric() || c == '_' || c == '-' || c == '/' {
+            end += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let scanned = &rest[..end];
+    let tag = scanned.trim_end_matches(['/', '-']);
+    if tag.is_empty() {
+        return None;
+    }
+    Some((tag.to_string(), i + 1 + end))
+}
+
+// ---------------------------------------------------------------------------
+// Index
+// ---------------------------------------------------------------------------
+
+/// In-memory index over a vault. See the crate docs for the representation
+/// (registered ids + last parsed note per id; queries computed on demand).
+#[derive(Default)]
+pub struct Index {
+    ids: BTreeSet<NoteId>,
+    parsed: HashMap<NoteId, ParsedNote>,
+}
+
+fn strip_md_suffix(s: &str) -> &str {
+    // Byte-wise check first: if the last 3 bytes are ASCII ".md", slicing
+    // at len-3 lands on the '.' boundary and is safe.
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[b.len() - 3..].eq_ignore_ascii_case(b".md") {
+        &s[..s.len() - 3]
+    } else {
+        s
+    }
+}
+
+/// Normalise an id/target for matching: trim, drop leading `./` and `/`,
+/// drop a trailing `.md`. Case is preserved (matching is case-sensitive).
+fn normalize_for_match(s: &str) -> String {
+    let mut t = s.trim();
+    while let Some(stripped) = t.strip_prefix("./") {
+        t = stripped;
+    }
+    strip_md_suffix(t.trim_start_matches('/')).to_string()
+}
+
+fn basename_of(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
+}
+
+fn normalize_tag_query(tag: &str) -> String {
+    tag.trim().trim_start_matches('#').to_lowercase()
+}
+
+impl Index {
+    /// Register an id with no parsed note (resolution target only).
+    pub fn register(&mut self, id: &NoteId) {
+        self.ids.insert(id.clone());
+    }
+
+    /// Insert or replace the parsed note for `id` (also registers `id`).
+    pub fn upsert(&mut self, id: &NoteId, parsed: &ParsedNote) {
+        self.ids.insert(id.clone());
+        self.parsed.insert(id.clone(), parsed.clone());
+    }
+
+    /// Drop `id` and its parsed note; all derived queries forget it.
+    pub fn remove(&mut self, id: &NoteId) {
+        self.ids.remove(id);
+        self.parsed.remove(id);
+    }
+
+    pub fn contains(&self, id: &NoteId) -> bool {
+        self.ids.contains(id)
+    }
+
+    /// All registered ids, sorted.
+    pub fn note_ids(&self) -> Vec<NoteId> {
+        self.ids.iter().cloned().collect()
+    }
+
+    /// Resolve a raw target (path or basename, `.md` optional, `#heading`
+    /// and `|alias` ignored) used in `from` to a registered id. Exact path match first,
+    /// then a unique basename match; ambiguous basename -> `None`. An empty
+    /// note part resolves to `from` itself if registered.
+    pub fn resolve(&self, from: &NoteId, target: &str) -> Option<NoteId> {
+        let note_part = target
+            .trim()
+            .split('|')
+            .next()
+            .unwrap_or("")
+            .split('#')
+            .next()
+            .unwrap_or("");
+        let wanted = normalize_for_match(note_part);
+        if wanted.is_empty() {
+            return self.contains(from).then(|| from.clone());
+        }
+        let mut exact = self
+            .ids
+            .iter()
+            .filter(|id| normalize_for_match(id) == wanted);
+        match (exact.next(), exact.next()) {
+            (Some(id), None) => return Some(id.clone()),
+            (Some(_), Some(_)) => return None, // ids differing only by ".md"
+            (None, None) => {}
+            (None, Some(_)) => return None, // unreachable: iterator is sequential
+        }
+        let base = basename_of(&wanted);
+        if base.is_empty() {
+            return None;
+        }
+        let mut matches = self
+            .ids
+            .iter()
+            .filter(|id| basename_of(&normalize_for_match(id)) == base);
+        match (matches.next(), matches.next()) {
+            (Some(id), None) => Some(id.clone()),
+            _ => None, // ambiguous or unknown basename
+        }
+    }
+
+    /// Resolved ids linked from `id` (embeds included when they resolve to
+    /// notes), sorted and de-duplicated. Unknown ids yield an empty vec.
+    pub fn outgoing(&self, id: &NoteId) -> Vec<NoteId> {
+        let Some(parsed) = self.parsed.get(id) else {
+            return Vec::new();
+        };
+        let mut out = BTreeSet::new();
+        for link in &parsed.links {
+            if let Some(resolved) = self.resolve(id, &link.target) {
+                out.insert(resolved);
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Ids of notes linking to `id`, sorted and de-duplicated.
+    pub fn backlinks(&self, id: &NoteId) -> Vec<NoteId> {
+        let mut out = BTreeSet::new();
+        for (src, parsed) in &self.parsed {
+            let links_here = parsed
+                .links
+                .iter()
+                .any(|l| self.resolve(src, &l.target).as_ref() == Some(id));
+            if links_here {
+                out.insert(src.clone());
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Raw targets of `id` that resolve to `None` (embeds included),
+    /// de-duplicated, in first-appearance order.
+    pub fn unresolved(&self, id: &NoteId) -> Vec<String> {
+        let Some(parsed) = self.parsed.get(id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = Vec::new();
+        for link in &parsed.links {
+            if self.resolve(id, &link.target).is_none() && !out.contains(&link.target) {
+                out.push(link.target.clone());
+            }
+        }
+        out
+    }
+
+    /// `(tag, notes)` pairs sorted by (lowercased) tag; grouping is
+    /// case-insensitive, display form from the first note in sorted-id order.
+    /// Each note list is sorted and de-duplicated.
+    pub fn all_tags(&self) -> Vec<(String, Vec<NoteId>)> {
+        let mut by_lower: BTreeMap<String, (String, BTreeSet<NoteId>)> = BTreeMap::new();
+        for id in &self.ids {
+            let Some(parsed) = self.parsed.get(id) else {
+                continue;
+            };
+            for tag in &parsed.tags {
+                let display = tag.trim().trim_start_matches('#');
+                let key = display.to_lowercase();
+                if key.is_empty() {
+                    continue;
+                }
+                by_lower
+                    .entry(key)
+                    .or_insert_with(|| (display.to_string(), BTreeSet::new()))
+                    .1
+                    .insert(id.clone());
+            }
+        }
+        by_lower
+            .into_values()
+            .map(|(display, ids)| (display, ids.into_iter().collect()))
+            .collect()
+    }
+
+    /// Notes carrying `tag` (case-insensitive, leading `#` optional),
+    /// sorted and de-duplicated.
+    pub fn notes_with_tag(&self, tag: &str) -> Vec<NoteId> {
+        let wanted = normalize_tag_query(tag);
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let mut out = BTreeSet::new();
+        for (id, parsed) in &self.parsed {
+            if parsed
+                .tags
+                .iter()
+                .any(|t| normalize_tag_query(t) == wanted)
+            {
+                out.insert(id.clone());
+            }
+        }
+        out.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(target: &str) -> RawLink {
+        RawLink {
+            target: target.to_string(),
+            alias: None,
+            heading: None,
+            embed: false,
+        }
+    }
+
+    #[test]
+    fn wikilink_alias_heading_embed() {
+        let p = parse_note("[[Target]] [[Target|Alias]] [[Target#Head]] [[Target#Head|Alias]] ![[image.png]] ![[note]]");
+        assert_eq!(
+            p.links,
+            vec![
+                link("Target"),
+                RawLink { target: "Target".into(), alias: Some("Alias".into()), heading: None, embed: false },
+                RawLink { target: "Target".into(), alias: None, heading: Some("Head".into()), embed: false },
+                RawLink { target: "Target".into(), alias: Some("Alias".into()), heading: Some("Head".into()), embed: false },
+                RawLink { target: "image.png".into(), alias: None, heading: None, embed: true },
+                RawLink { target: "note".into(), alias: None, heading: None, embed: true },
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_links_note_only() {
+        let p = parse_note("[Local](folder/note.md) [Noext](folder/other) [Frag](a.md#Sec) [Web](https://example.com/x.md) [Mail](mailto:a@b.c) [Img](pic.png) [Anchor](#Sec)");
+        assert_eq!(
+            p.links,
+            vec![
+                RawLink { target: "folder/note.md".into(), alias: Some("Local".into()), heading: None, embed: false },
+                RawLink { target: "folder/other".into(), alias: Some("Noext".into()), heading: None, embed: false },
+                RawLink { target: "a.md".into(), alias: Some("Frag".into()), heading: Some("Sec".into()), embed: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn code_fence_and_inline_code_excluded() {
+        let text = "[[Kept]] `#notatag [[Nope]]`\n```\n# Not A Heading\n[[Fenced]] #fenced\n```\n# Real Heading\nAfter [[AlsoKept]] #real?\n";
+        let p = parse_note(text);
+        assert_eq!(p.headings, vec!["Real Heading".to_string()]);
+        let targets: Vec<&str> = p.links.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets, vec!["Kept", "AlsoKept"]);
+        assert_eq!(p.tags, vec!["real"]);
+    }
+
+    #[test]
+    fn tag_vs_heading_disambiguation() {
+        let p = parse_note("#tagone\n# Heading One\n## Heading Two ##\n####### Not A Heading\ntext #nested/tag and #TagOne dup\n#123 numeric\n#_UNDER_score\n");
+        assert_eq!(p.headings, vec!["Heading One", "Heading Two"]);
+        // case-insensitive dedup keeps first form "tagone"
+        assert_eq!(p.tags, vec!["tagone", "nested/tag", "_UNDER_score"]);
+    }
+
+    #[test]
+    fn cjk_tag() {
+        let p = parse_note("正文 #中文标签 结束");
+        assert_eq!(p.tags, vec!["中文标签"]);
+    }
+
+    #[test]
+    fn frontmatter_inline_and_dash_tags() {
+        let inline = parse_note("---\ntitle: Hi\ntags: [Rust, notes]\ndraft: true\n---\n# Body\n");
+        assert_eq!(inline.tags, vec!["Rust", "notes"]);
+        assert_eq!(inline.headings, vec!["Body"]);
+
+        let dash = parse_note("---\ntags:\n  - alpha\n  - Beta\ncreated: 2026-01-01\n  - not-a-tag\n---\nBody #alpha #gamma\n");
+        // frontmatter first, body tag #alpha deduped, "- not-a-tag" after a
+        // new top-level key is not part of the list.
+        assert_eq!(dash.tags, vec!["alpha", "Beta", "gamma"]);
+    }
+
+    fn three_note_index() -> Index {
+        let mut idx = Index::default();
+        idx.upsert(
+            &"a.md".to_string(),
+            &parse_note("[[b]] [[folder/c#Sec|Cee]] #Rust"),
+        );
+        idx.upsert(&"folder/b.md".to_string(), &parse_note("[[a]] #rust"));
+        idx.upsert(
+            &"folder/c.md".to_string(),
+            &parse_note("[[b]] #notes"),
+        );
+        idx
+    }
+
+    #[test]
+    fn index_outgoing_and_backlinks() {
+        let idx = three_note_index();
+        assert_eq!(idx.note_ids(), vec!["a.md", "folder/b.md", "folder/c.md"]);
+        assert!(idx.contains(&"a.md".to_string()));
+        assert_eq!(
+            idx.outgoing(&"a.md".to_string()),
+            vec!["folder/b.md", "folder/c.md"]
+        );
+        assert_eq!(
+            idx.backlinks(&"folder/b.md".to_string()),
+            vec!["a.md", "folder/c.md"]
+        );
+        assert_eq!(idx.backlinks(&"a.md".to_string()), vec!["folder/b.md"]);
+        assert!(idx.outgoing(&"missing.md".to_string()).is_empty());
+    }
+
+    #[test]
+    fn upsert_replaces_stale_links() {
+        let mut idx = three_note_index();
+        idx.upsert(&"a.md".to_string(), &parse_note("no links here"));
+        assert!(idx.outgoing(&"a.md".to_string()).is_empty());
+        assert_eq!(
+            idx.backlinks(&"folder/b.md".to_string()),
+            vec!["folder/c.md"],
+            "stale backlink from a.md must be gone"
+        );
+    }
+
+    #[test]
+    fn remove_cleans_backlinks() {
+        let mut idx = three_note_index();
+        idx.remove(&"folder/c.md".to_string());
+        assert!(!idx.contains(&"folder/c.md".to_string()));
+        assert_eq!(idx.outgoing(&"a.md".to_string()), vec!["folder/b.md"]);
+        assert_eq!(idx.backlinks(&"folder/b.md".to_string()), vec!["a.md"]);
+        assert_eq!(idx.unresolved(&"a.md".to_string()), vec!["folder/c"]);
+    }
+
+    #[test]
+    fn resolve_path_basename_suffix_ambiguous() {
+        let mut idx = Index::default();
+        for id in ["a/note.md", "b/note.md", "unique.md"] {
+            idx.register(&id.to_string());
+        }
+        let from = "unique.md".to_string();
+        // by exact path, .md optional, heading ignored
+        assert_eq!(idx.resolve(&from, "a/note"), Some("a/note.md".to_string()));
+        assert_eq!(idx.resolve(&from, "a/note.md"), Some("a/note.md".to_string()));
+        assert_eq!(idx.resolve(&from, "b/note#Head"), Some("b/note.md".to_string()));
+        // by unique basename, .md optional
+        assert_eq!(idx.resolve(&from, "unique"), Some("unique.md".to_string()));
+        assert_eq!(idx.resolve(&from, "unique.md"), Some("unique.md".to_string()));
+        // ambiguous basename and unknown -> None
+        assert_eq!(idx.resolve(&from, "note"), None);
+        assert_eq!(idx.resolve(&from, "note.md"), None);
+        assert_eq!(idx.resolve(&from, "ghost"), None);
+    }
+
+    #[test]
+    fn unresolved_listing() {
+        let mut idx = Index::default();
+        idx.upsert(
+            &"a.md".to_string(),
+            &parse_note("[[b]] [[ghost]] [[ghost]] [[also/missing]]"),
+        );
+        idx.register(&"b.md".to_string());
+        assert_eq!(idx.unresolved(&"a.md".to_string()), vec!["ghost", "also/missing"]);
+        assert!(idx.unresolved(&"b.md".to_string()).is_empty());
+        assert!(idx.unresolved(&"missing.md".to_string()).is_empty());
+    }
+
+    #[test]
+    fn unicode_ids_and_frontmatter_keys_do_not_panic() {
+        // Byte offsets 5 / len-3 land inside multibyte chars here.
+        let p = parse_note("---\néééx: 1\ntags: [ok]\n---\nbody\n");
+        assert_eq!(p.tags, vec!["ok"]);
+
+        let mut idx = Index::default();
+        idx.register(&"café/aéé.md".to_string());
+        let from = "café/aéé.md".to_string();
+        assert_eq!(
+            idx.resolve(&from, "café/aéé|Alias"),
+            Some("café/aéé.md".to_string())
+        );
+        assert_eq!(idx.resolve(&from, "aéé"), Some("café/aéé.md".to_string()));
+    }
+
+    #[test]
+    fn tags_index_case_insensitive() {
+        let idx = three_note_index();
+        assert_eq!(
+            idx.notes_with_tag("RUST"),
+            vec!["a.md", "folder/b.md"]
+        );
+        assert_eq!(idx.notes_with_tag("#rust"), vec!["a.md", "folder/b.md"]);
+        let all = idx.all_tags();
+        assert_eq!(
+            all,
+            vec![
+                ("notes".to_string(), vec!["folder/c.md".to_string()]),
+                (
+                    "Rust".to_string(),
+                    vec!["a.md".to_string(), "folder/b.md".to_string()]
+                ),
+            ]
+        );
+    }
+}

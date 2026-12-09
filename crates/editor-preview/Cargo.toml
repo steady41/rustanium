@@ -1,0 +1,21 @@
+[package]
+name = "editor-preview"
+version = "0.1.0"
+edition = "2021"
+description = "Markdown highlighter for iced TextEditor + pulldown-cmark preview span renderer"
+license = "MIT"
+
+[lib]
+name = "editor_preview"
+path = "src/lib.rs"
+
+[[bin]]
+name = "demo-editor"
+path = "src/bin/demo-editor.rs"
+
+[dependencies]
+# Workspace iced: default features ON (wgpu renderer, flipped from the
+# wave-1 tiny-skia selection; the public API is renderer-agnostic since
+# both iced renderers use `iced::Font` as `Renderer::Font`).
+iced.workspace = true
+pulldown-cmark = "0.13"

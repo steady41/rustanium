@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/app",
+    "crates/vault-core",
+    "crates/markdown-index",
+    "crates/editor-preview",
+    "crates/graph-view",
+    "crates/switcher",
+]
+
+[workspace.dependencies]
+# Default features stay ON (wgpu renderer). "advanced" exposes
+# iced::advanced (editor-preview's text highlighter trait), "canvas"
+# gates iced::widget::canvas (graph-view), "smol" provides the
+# iced::time::every executor backend without tokio.
+iced = { version = "0.14", features = ["advanced", "canvas", "smol"] }
