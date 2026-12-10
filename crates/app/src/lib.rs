@@ -168,8 +168,12 @@ impl From<GraphEvent> for Message {
 
 pub fn new() -> App {
     let vault_path = resolve_vault_path();
+    // Seed sample notes only into a vault directory the app is about to
+    // create itself; never write into a pre-existing (e.g. user-supplied)
+    // vault directory. Captured before seed_vault's create_dir_all.
+    let existed_before = vault_path.exists();
     let mut seed_error: Option<String> = None;
-    if let Err(e) = seed_vault(&vault_path) {
+    if let Err(e) = seed_vault(&vault_path, !existed_before) {
         logging::log_line(&format!("vault setup failed vault={}: {e}", path_tail(&vault_path)));
         seed_error = Some(format!("vault setup failed: {e}"));
     }
@@ -279,10 +283,17 @@ fn resolve_vault_path() -> PathBuf {
     Path::new(&home).join("Documents").join("RustaniumVault")
 }
 
-/// Create the vault dir if needed and seed the two sample notes
-/// (each only when missing, so re-runs never overwrite user edits).
-fn seed_vault(path: &Path) -> std::io::Result<()> {
+/// Create the vault dir if needed. Seed the two sample notes (each only
+/// when missing, so re-runs never overwrite user edits) only when `seed`
+/// is set — i.e. the directory did not exist before (`new` passes
+/// `!existed_before`). A pre-existing vault directory, however it was
+/// resolved (CLI arg, `RUSTANIUM_VAULT`, or the default path) and even if
+/// it is empty, is never written to here.
+fn seed_vault(path: &Path, seed: bool) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
+    if !seed {
+        return Ok(());
+    }
     let welcome = path.join("Welcome.md");
     if !welcome.exists() {
         std::fs::write(&welcome, WELCOME_MD)?;
