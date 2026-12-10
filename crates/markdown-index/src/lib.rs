@@ -1142,6 +1142,352 @@ impl Index {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Unlinked mentions
+// ---------------------------------------------------------------------------
+
+/// Find notes that mention `target` by title/stem in plain text without
+/// linking to it (Obsidian-style unlinked mentions, for a backlinks panel
+/// second section). Pure helper: it adds no state to [`Index`] and keeps
+/// no texts itself — the caller supplies the note texts it already holds
+/// (e.g. retained at reindex time).
+///
+/// # Needles
+///
+/// Derived from `target` (a [`NoteId`] such as `"Projects/Rustanium.md"`):
+///
+/// * the **path needle**: `target` without a trailing `.md` (any case),
+///   e.g. `"Projects/Rustanium"`;
+/// * the **stem needle**: the basename of that path, e.g. `"Rustanium"`.
+///   If the stem is empty (target `""`, `".md"`, `"folder/"`, …) the
+///   result is `vec![]`.
+///
+/// Matching is case-insensitive (Unicode `to_lowercase` on both needles
+/// and searched text; not full case folding, so e.g. `ß` does not fold
+/// to `ss`).
+///
+/// # Boundaries (deliberate asymmetry)
+///
+/// * The **stem** needle requires word-ish boundaries: the character
+///   immediately before and after the occurrence (if any) must not be
+///   alphanumeric (Unicode `char::is_alphanumeric`) and must not be
+///   `_`. So `"my Rustanium,"` matches but `"Rustaniumx"`, `"xRustanium"`
+///   and `"_Rustanium"` do not — this guards against the many false
+///   positives a bare stem substring would produce.
+/// * The **path** needle (only considered when it differs from the stem,
+///   i.e. the target is in a folder) matches as a plain substring with
+///   **no** boundary rule. Rationale: a slash-containing path is far
+///   more distinctive than a bare stem, and real mentions often abut
+///   punctuation that is hard to enumerate. The accepted cost: embedded
+///   occurrences such as `"xProjects/Rustanium"` and
+///   `"Projects/Rustaniumx"` also count (pinned by tests). For a
+///   root-level target the path equals the stem, so only the bounded
+///   stem rule applies — otherwise the exemption would readmit exactly
+///   the false positives the boundary rule exists to stop.
+///
+/// # Exclusions and searched regions
+///
+/// * The target note itself (exact `id == target` string equality) is
+///   never reported.
+/// * Notes already in `index.backlinks(target)` (resolved links, computed
+///   once for the whole call) are excluded: they are linked, not
+///   unlinked, even if they also mention the title in plain text.
+///   Exclusion follows *resolved* backlinks only — wikilink syntax is
+///   not parsed out of the searched text, so an *unresolved* attempted
+///   link (`[[Rustanium]]` that the index cannot resolve, e.g. an
+///   ambiguous stem) still counts as a mention via the plain-text rules.
+/// * Search skips, mirroring [`parse_note`]'s regions: the frontmatter
+///   block (via the same `split_frontmatter`; unterminated frontmatter is
+///   searched as body, as there too), fenced code blocks (a
+///   fence-delimiter line toggles; an unclosed fence excludes the rest),
+///   and same-line inline code spans (backtick
+///   runs closed by a run of the same length via `find_code_close`; an
+///   unmatched run makes the rest of the line code). The fence tracking
+///   is replicated minimally here because `parse_note`'s scanner is
+///   line-based and collects links/tags rather than probing substrings.
+/// * Mentions inside headings **count** (no heading exclusion — keep
+///   simple, per design).
+///
+/// # Result and cost
+///
+/// Sorted by id, de-duplicated (including duplicate ids in the input).
+/// Cost is `O(total searched text)` per call plus one (cached, after
+/// first build) `Index::backlinks` — callers should invoke this on
+/// selection change only, not per frame/keystroke.
+///
+/// # Extension point (aliases — not implemented)
+///
+/// When/if the index gains note aliases (`Index::aliases_of` /
+/// `ParsedNote` alias data), extend the needle set with each alias of
+/// `target`, applying the stem boundary rule to aliases. This function
+/// deliberately does **not** reference any alias API, so it compiles
+/// against an index without one; the signature need not change.
+pub fn find_unlinked_mentions(
+    target: &NoteId,
+    notes: &[(NoteId, String)],
+    index: &Index,
+) -> Vec<NoteId> {
+    let path = strip_md_suffix(target.trim());
+    let stem = basename_of(path);
+    if stem.is_empty() {
+        return Vec::new();
+    }
+    let stem_lower = stem.to_lowercase();
+    // Path needle only when it differs from the stem (folder target);
+    // see the boundary asymmetry documented above.
+    let path_lower: Option<String> = if path != stem {
+        Some(path.to_lowercase())
+    } else {
+        None
+    };
+    let linked: BTreeSet<NoteId> = index.backlinks(target).into_iter().collect();
+    let mut found: BTreeSet<NoteId> = BTreeSet::new();
+    for (id, text) in notes {
+        if id == target || linked.contains(id) {
+            continue;
+        }
+        if text_mentions_target(text, path_lower.as_deref(), &stem_lower) {
+            found.insert(id.clone());
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Whether `text` mentions the target outside frontmatter, fenced code
+/// and inline code (see [`find_unlinked_mentions`] for the full rules).
+fn text_mentions_target(text: &str, path_lower: Option<&str>, stem_lower: &str) -> bool {
+    let (_tags, body) = split_frontmatter(text);
+    let mut in_fence = false;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if line_mentions_target(line, path_lower, stem_lower) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Search one line's plain (non-inline-code) segments for a mention.
+fn line_mentions_target(line: &str, path_lower: Option<&str>, stem_lower: &str) -> bool {
+    let mut plain_start = 0usize;
+    let mut i = 0usize;
+    while i < line.len() {
+        let rest = &line[i..];
+        let ch = rest.chars().next().unwrap();
+        if ch == '`' {
+            let run = rest.chars().take_while(|&c| c == '`').count();
+            if segment_mentions_target(&line[plain_start..i], path_lower, stem_lower) {
+                return true;
+            }
+            match find_code_close(&rest[run..], run) {
+                Some(close) => {
+                    i += run + close + run;
+                    plain_start = i;
+                }
+                // Unmatched backtick run: rest of the line is code (and
+                // the preceding plain segment already tested negative).
+                None => return false,
+            }
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+    segment_mentions_target(&line[plain_start..], path_lower, stem_lower)
+}
+
+/// Search one plain segment: path needle as substring, stem needle with
+/// word-ish boundaries. Boundary checks run on the lowercased segment;
+/// case folding does not move a char across the alphanumeric/`_`
+/// classes for practical purposes.
+fn segment_mentions_target(segment: &str, path_lower: Option<&str>, stem_lower: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    let lower = segment.to_lowercase();
+    if let Some(path) = path_lower {
+        if lower.contains(path) {
+            return true;
+        }
+    }
+    for (idx, _) in lower.match_indices(stem_lower) {
+        let before_ok = lower[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        let after_start = idx + stem_lower.len();
+        let after_ok = lower[after_start..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod unlinked_mentions_tests {
+    use super::*;
+
+    fn run(target: &str, notes: &[(&str, &str)], index: &Index) -> Vec<NoteId> {
+        let owned: Vec<(NoteId, String)> = notes
+            .iter()
+            .map(|(id, text)| (id.to_string(), text.to_string()))
+            .collect();
+        find_unlinked_mentions(&target.to_string(), &owned, index)
+    }
+
+    fn mentions(target: &str, notes: &[(&str, &str)]) -> Vec<NoteId> {
+        run(target, notes, &Index::default())
+    }
+
+    #[test]
+    fn stem_requires_word_boundaries() {
+        let notes = [
+            ("a.md", "Rustaniumx is longer"),
+            ("b.md", "my Rustanium, ok"),
+            ("c.md", "xRustanium"),
+            ("d.md", "_Rustanium"),
+            ("e.md", "Rustanium_"),
+            ("f.md", "(Rustanium)"),
+        ];
+        assert_eq!(
+            mentions("Rustanium.md", &notes),
+            vec!["b.md".to_string(), "f.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn matching_is_case_insensitive() {
+        let notes = [
+            ("a.md", "see rustanium here"),
+            ("b.md", "RUSTANIUM"),
+            ("c.md", "RuStAnIuM."),
+        ];
+        assert_eq!(
+            mentions("Rustanium.md", &notes),
+            vec![
+                "a.md".to_string(),
+                "b.md".to_string(),
+                "c.md".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn path_needle_matches_without_boundary_rule() {
+        // Documented asymmetry: the slash path is a plain substring.
+        // "xProjects/Rustanium" and "Projects/Rustaniumx" count via the
+        // path needle even though the stem there fails its boundaries.
+        let notes = [
+            ("a.md", "the Projects/Rustanium guide"),
+            ("b.md", "xProjects/Rustanium"),
+            ("c.md", "Projects/Rustaniumx"),
+            ("d.md", "Projects/Other"),
+        ];
+        assert_eq!(
+            mentions("Projects/Rustanium.md", &notes),
+            vec![
+                "a.md".to_string(),
+                "b.md".to_string(),
+                "c.md".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn fenced_code_is_excluded() {
+        let notes = [
+            ("a.md", "```\nRustanium\n```\n"),
+            ("b.md", "~~~\nRustanium\n~~~\n"),
+            ("c.md", "```\nRustanium\n```\nRustanium after the fence"),
+            ("d.md", "```\nnever closed\nRustanium"),
+        ];
+        assert_eq!(mentions("Rustanium.md", &notes), vec!["c.md".to_string()]);
+    }
+
+    #[test]
+    fn inline_code_is_excluded() {
+        let notes = [
+            ("a.md", "use `Rustanium` here"),
+            ("b.md", "use `code` then Rustanium"),
+            ("c.md", "an unmatched `Rustanium to end of line"),
+        ];
+        assert_eq!(mentions("Rustanium.md", &notes), vec!["b.md".to_string()]);
+    }
+
+    #[test]
+    fn linked_notes_are_excluded() {
+        let mut idx = Index::default();
+        idx.register(&"Rustanium.md".to_string());
+        idx.upsert(
+            &"linked.md".to_string(),
+            &parse_note("[[Rustanium]]"),
+        );
+        let notes = [
+            ("linked.md", "[[Rustanium]] and Rustanium in plain text"),
+            ("plain.md", "Rustanium in plain text"),
+            ("none.md", "nothing relevant"),
+        ];
+        assert_eq!(
+            run("Rustanium.md", &notes, &idx),
+            vec!["plain.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn self_is_excluded_and_headings_count() {
+        let notes = [
+            ("Rustanium.md", "# Rustanium\nself mention"),
+            ("other.md", "# Rustanium\nheading mention counts"),
+        ];
+        assert_eq!(
+            mentions("Rustanium.md", &notes),
+            vec!["other.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn frontmatter_is_excluded() {
+        let notes = [
+            ("a.md", "---\ntitle: Rustanium\n---\nplain body"),
+            ("b.md", "---\ntitle: Other\n---\nbody mentions Rustanium"),
+        ];
+        assert_eq!(mentions("Rustanium.md", &notes), vec!["b.md".to_string()]);
+    }
+
+    #[test]
+    fn result_is_sorted_and_deduped() {
+        let notes = [
+            ("z.md", "Rustanium"),
+            ("a.md", "no mention"),
+            ("z.md", "Rustanium again"),
+            ("m.md", "rustanium"),
+        ];
+        assert_eq!(
+            mentions("Rustanium.md", &notes),
+            vec!["m.md".to_string(), "z.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn empty_notes_and_empty_stem_yield_nothing() {
+        assert!(mentions("Rustanium.md", &[]).is_empty());
+        let notes = [("a.md", "Rustanium")];
+        assert!(mentions(".md", &notes).is_empty());
+        assert!(mentions("", &notes).is_empty());
+        assert!(mentions("folder/", &notes).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
