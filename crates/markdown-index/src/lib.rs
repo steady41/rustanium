@@ -25,8 +25,11 @@
 //!   `heading_infos` with their 1-based line number in the original text
 //!   (frontmatter lines count) and ATX level (1..=6).
 //! * Frontmatter: if the text starts with a `---` block closed by `---`/`...`,
-//!   only a simple `tags:` key is read — inline (`tags: [a, b]`, also plain
-//!   comma/space lists) and dash list items. Other fields are ignored. The
+//!   only simple `tags:` and `aliases:` keys are read — inline
+//!   (`tags: [a, b]`, also plain comma/space lists) and dash list items.
+//!   Aliases additionally accept the singular `alias:` key, plain comma
+//!   lists, and a plain scalar as a single alias (which may contain spaces,
+//!   e.g. `aliases: Rustanium App`). Other fields are ignored. The
 //!   frontmatter block itself is not scanned for links/tags/headings.
 //!
 //! Ignored regions: fenced code blocks (a line whose trimmed start begins with
@@ -55,12 +58,18 @@
 //!
 //! Resolution (`resolve`): the heading/fragment part (`#...`) is ignored.
 //! A leading `./` or `/` is stripped and a trailing `.md` (any case) is
-//! optional. Matching is case-sensitive against the registered ids (also
-//! stripped of `.md`): first an exact full-path match, then the last path
-//! segment (basename) if it matches exactly one note. Ambiguous or unmatched
-//! basenames yield `None`. An empty note part (`[[#Heading]]`) resolves to
-//! the source note itself, if registered. `upsert` registers the id;
-//! `register` registers an id without a parsed note.
+//! optional. Matching against registered ids (also stripped of `.md`) is
+//! case-sensitive: first an exact full-path match, then the last path
+//! segment (basename) if it matches exactly one note. Only if neither
+//! step yields a unique id does resolution fall back to frontmatter
+//! aliases ([`ParsedNote::aliases`]), matched case-insensitively (Unicode
+//! lowercase) against the whole normalised target; an alias claimed by
+//! two or more notes yields `None`, mirroring ambiguous basenames. An
+//! empty note part (`[[#Heading]]`) resolves to the source note itself,
+//! if registered. Alias lookups are computed on demand from the stored
+//! parses (no separate alias map to keep in sync): the fallback scans
+//! every parsed note's aliases, O(notes × aliases) per fallback lookup,
+//! and is skipped entirely when path/basename already resolved.
 //!
 //! Tags in the index are grouped case-insensitively (matching
 //! `notes_with_tag`), with the display form taken from the first note in
@@ -108,11 +117,14 @@ pub struct ParsedNote {
     /// Per-heading position/level, parallel to `headings`: same length,
     /// same order, and `heading_infos[i].title == headings[i]`.
     pub heading_infos: Vec<HeadingInfo>,
+    /// Alternative names from frontmatter `aliases:` (or singular
+    /// `alias:`), as written, de-duplicated case-insensitively.
+    pub aliases: Vec<String>,
 }
 
 /// Parse one markdown note's text. See the crate docs for rules and limits.
 pub fn parse_note(text: &str) -> ParsedNote {
-    let (mut tags, body, body_line_offset) = split_frontmatter(text);
+    let (mut tags, aliases, body, body_line_offset) = split_frontmatter(text);
     let mut links = Vec::new();
     let mut headings = Vec::new();
     let mut heading_infos = Vec::new();
@@ -141,6 +153,7 @@ pub fn parse_note(text: &str) -> ParsedNote {
         tags,
         headings,
         heading_infos,
+        aliases,
     }
 }
 
@@ -428,46 +441,64 @@ fn rewrite_markdown_link(
 // Frontmatter
 // ---------------------------------------------------------------------------
 
-/// Returns (tags, body, body_line_offset). No/unterminated frontmatter ->
-/// ([], whole text, 0). `body_line_offset` is the number of lines skipped
-/// before `body` starts, so heading line numbers stay original-text based.
-fn split_frontmatter(text: &str) -> (Vec<String>, &str, usize) {
+/// Returns (tags, aliases, body, body_line_offset).
+/// No/unterminated frontmatter -> ([], [], whole text, 0).
+/// `body_line_offset` is the number of lines skipped before `body`
+/// starts, so heading line numbers stay original-text based.
+fn split_frontmatter(text: &str) -> (Vec<String>, Vec<String>, &str, usize) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     if lines.first().map(|l| l.trim()) != Some("---") {
-        return (Vec::new(), text, 0);
+        return (Vec::new(), Vec::new(), text, 0);
     }
     let Some(close) = lines[1..]
         .iter()
         .position(|l| matches!(l.trim(), "---" | "..."))
         .map(|p| p + 1)
     else {
-        return (Vec::new(), text, 0); // unterminated: treat everything as body
+        return (Vec::new(), Vec::new(), text, 0); // unterminated: treat as body
     };
     let mut tags = Vec::new();
+    let mut aliases = Vec::new();
     let mut in_tags_list = false;
+    let mut in_aliases_list = false;
     for raw in &lines[1..close] {
         let line = raw.trim_end_matches(['\n', '\r']);
         let trimmed = line.trim_start();
         if has_tags_key(trimmed) {
             in_tags_list = true;
+            in_aliases_list = false;
             let rest = trimmed[5..].trim();
             if !rest.is_empty() {
                 parse_inline_tag_list(rest, &mut tags);
+            }
+        } else if let Some(rest) = alias_key_rest(trimmed) {
+            in_aliases_list = true;
+            in_tags_list = false;
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                parse_inline_alias_list(rest, &mut aliases);
             }
         } else if in_tags_list && is_dash_item(trimmed) {
             let item = trimmed[1..].trim();
             let item = item.split_whitespace().next().unwrap_or("");
             push_tag(&mut tags, clean_tag_token(item));
+        } else if in_aliases_list && is_dash_item(trimmed) {
+            // Unlike tags, a dash alias item is the whole rest of the line
+            // (aliases may contain spaces).
+            let item = trimmed[1..].trim();
+            push_alias(&mut aliases, clean_alias_token(item));
         } else if !trimmed.is_empty()
             && !line.starts_with(|c: char| c.is_whitespace())
             && !trimmed.starts_with('-')
         {
-            in_tags_list = false; // a new top-level key ends the dash list
+            // A new top-level key ends either dash list.
+            in_tags_list = false;
+            in_aliases_list = false;
         }
     }
     let body_start: usize = lines[..=close].iter().map(|l| l.len()).sum();
-    (tags, &text[body_start..], close + 1)
+    (tags, aliases, &text[body_start..], close + 1)
 }
 
 fn has_tags_key(s: &str) -> bool {
@@ -519,6 +550,73 @@ fn push_tag(tags: &mut Vec<String>, tag: &str) {
     let lower = tag.to_lowercase();
     if !tags.iter().any(|t| t.to_lowercase() == lower) {
         tags.push(tag.to_string());
+    }
+}
+
+/// Rest after an `aliases:` (or singular `alias:`) key, if this line has
+/// one. Obsidian Properties uses `aliases:`; `alias:` is accepted as a
+/// bonus (same code path, negligible cost). Case-insensitive like `tags:`.
+fn alias_key_rest(s: &str) -> Option<&str> {
+    // Byte-wise prefix checks (as in has_tags_key): a matched prefix is
+    // pure ASCII, so slicing at 8 / 6 is on a char boundary.
+    let b = s.as_bytes();
+    if b.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"aliases:")) {
+        Some(&s[8..])
+    } else if b.get(..6).is_some_and(|p| p.eq_ignore_ascii_case(b"alias:")) {
+        Some(&s[6..])
+    } else {
+        None
+    }
+}
+
+/// `[a, b]` or a plain comma list (split on commas); otherwise the whole
+/// rest is a single alias, which may contain spaces (`aliases: My App`).
+fn parse_inline_alias_list(rest: &str, aliases: &mut Vec<String>) {
+    if let Some(inner) = bracket_inner(rest) {
+        for part in inner.split(',') {
+            push_alias(aliases, clean_alias_token(part));
+        }
+    } else if rest.contains(',') {
+        for part in rest.split(',') {
+            push_alias(aliases, clean_alias_token(part));
+        }
+    } else {
+        push_alias(aliases, clean_alias_token(rest));
+    }
+}
+
+/// Inside of a leading `[...]` oneline list, if present (same extraction
+/// the tag list reader allows: suffix `]`, else up to the first `]`).
+fn bracket_inner(rest: &str) -> Option<&str> {
+    rest.strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .or_else(|| rest.strip_prefix('[').and_then(|r| r.find(']').map(|i| &r[..i])))
+}
+
+fn clean_alias_token(s: &str) -> &str {
+    let s = s.trim();
+    // Strip one surrounding quote pair (ASCII quotes are 1 byte, so
+    // slicing inside them is on char boundaries).
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return s[1..s.len() - 1].trim();
+        }
+    }
+    s
+}
+
+/// De-duplicate case-insensitively (Unicode lowercase), keep first form.
+fn push_alias(aliases: &mut Vec<String>, alias: &str) {
+    let alias = alias.trim();
+    if alias.is_empty() {
+        return;
+    }
+    let lower = alias.to_lowercase();
+    if !aliases.iter().any(|a| a.to_lowercase() == lower) {
+        aliases.push(alias.to_string());
     }
 }
 
@@ -836,9 +934,11 @@ impl Index {
         self.ids.iter().cloned().collect()
     }
 
-    /// Resolve a raw target (path or basename, `.md` optional, `#heading`
-    /// and `|alias` ignored) used in `from` to a registered id. Exact path match first,
-    /// then a unique basename match; ambiguous basename -> `None`. An empty
+    /// Resolve a raw target (path, basename, or alias, `.md` optional,
+    /// `#heading` and `|alias` ignored) used in `from` to a registered id.
+    /// Precedence: exact path, then unique basename, then case-insensitive
+    /// frontmatter alias (unique claimant only). Ambiguous basename or
+    /// alias -> `None` from that step (later steps still try). An empty
     /// note part resolves to `from` itself if registered.
     pub fn resolve(&self, from: &NoteId, target: &str) -> Option<NoteId> {
         let note_part = target
@@ -872,9 +972,56 @@ impl Index {
             .iter()
             .filter(|id| basename_of(&normalize_for_match(id)) == base);
         match (matches.next(), matches.next()) {
-            (Some(id), None) => Some(id.clone()),
-            _ => None, // ambiguous or unknown basename
+            (Some(id), None) => return Some(id.clone()),
+            _ => {} // ambiguous or unknown basename: try aliases
         }
+        self.resolve_by_alias(&wanted)
+    }
+
+    /// Alias fallback for `resolve`: the unique note claiming alias
+    /// `wanted` (already normalised), or `None` if none/multiple claim it.
+    fn resolve_by_alias(&self, wanted: &str) -> Option<NoteId> {
+        let hits = self.notes_by_alias(wanted);
+        match hits.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        }
+    }
+
+    /// Frontmatter aliases declared by `id`, as written (empty if the id
+    /// is unknown or was only registered, never upserted).
+    pub fn aliases_of(&self, id: &NoteId) -> Vec<String> {
+        self.parsed.get(id).map(|p| p.aliases.clone()).unwrap_or_default()
+    }
+
+    /// Notes claiming `alias`, sorted and de-duplicated. Matching is
+    /// case-insensitive (Unicode lowercase) after the same normalisation
+    /// targets get in `resolve` (trim, leading `./`/`/` and trailing
+    /// `.md` stripped) applied to both the query and each stored alias;
+    /// the whole normalised string must match (aliases are logical
+    /// names, not paths). Computed on demand from the stored parses —
+    /// O(notes × aliases) per call — so `upsert`/`remove` need no extra
+    /// alias bookkeeping and can never leave it stale. Registered notes
+    /// without a parsed note never claim an alias.
+    pub fn notes_by_alias(&self, alias: &str) -> Vec<NoteId> {
+        let wanted = normalize_for_match(alias).to_lowercase();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let mut out = BTreeSet::new();
+        for id in &self.ids {
+            let Some(parsed) = self.parsed.get(id) else {
+                continue;
+            };
+            if parsed
+                .aliases
+                .iter()
+                .any(|a| normalize_for_match(a).to_lowercase() == wanted)
+            {
+                out.insert(id.clone());
+            }
+        }
+        out.into_iter().collect()
     }
 
     /// Resolved ids linked from `id` (embeds included when they resolve to
@@ -1385,5 +1532,219 @@ mod tests {
         assert!(idx.backlinks(&"b.md".to_string()).is_empty());
         idx.register(&"b.md".to_string());
         assert_eq!(idx.backlinks(&"b.md".to_string()), vec!["a.md".to_string()]);
+    }
+
+    // -- aliases -------------------------------------------------------------
+
+    #[test]
+    fn frontmatter_aliases_inline_dash_and_plain_forms() {
+        // Inline bracket list (aliases may contain spaces); tags still parsed.
+        let p = parse_note(
+            "---\naliases: [Rustanium App, Rusty]\ntags: [project]\n---\n# Body #live\n",
+        );
+        assert_eq!(p.aliases, vec!["Rustanium App", "Rusty"]);
+        assert_eq!(p.tags, vec!["project", "live"]);
+        assert_eq!(p.headings, vec!["Body"]);
+
+        // Dash list: whole rest of line per item; next top-level key ends it.
+        let d = parse_note(
+            "---\ntags: [project]\naliases:\n  - Rusty\n  - The App\ncreated: 2026-01-01\n  - not-an-alias\n---\nBody\n",
+        );
+        assert_eq!(d.aliases, vec!["Rusty", "The App"]);
+        assert_eq!(d.tags, vec!["project"]);
+
+        // Plain comma list and plain scalar (single alias with spaces).
+        let c = parse_note("---\naliases: Rusty, The App\n---\nBody\n");
+        assert_eq!(c.aliases, vec!["Rusty", "The App"]);
+        let s = parse_note("---\naliases: Rustanium App\n---\nBody\n");
+        assert_eq!(s.aliases, vec!["Rustanium App"]);
+
+        // Quoted aliases are unquoted; case-insensitive dedup keeps first.
+        let q = parse_note("---\naliases: [\"Rusty\", 'rusty', Rusty]\n---\nBody\n");
+        assert_eq!(q.aliases, vec!["Rusty"]);
+    }
+
+    #[test]
+    fn frontmatter_singular_alias_key_supported() {
+        let p = parse_note("---\nalias: [Rusty]\n---\nBody\n");
+        assert_eq!(p.aliases, vec!["Rusty"]);
+        let d = parse_note("---\nalias:\n  - Solo\n---\nBody\n");
+        assert_eq!(d.aliases, vec!["Solo"]);
+    }
+
+    #[test]
+    fn resolve_by_alias_and_backlinks() {
+        let mut idx = Index::default();
+        idx.upsert(
+            &"projects/app.md".to_string(),
+            &parse_note("---\naliases: [Rustanium App, Rusty]\n---\n# App\n"),
+        );
+        idx.upsert(
+            &"home.md".to_string(),
+            &parse_note("[[Rusty]] [[Rustanium App]] [[missing]]"),
+        );
+        let from = "home.md".to_string();
+        assert_eq!(idx.resolve(&from, "Rusty"), Some("projects/app.md".to_string()));
+        assert_eq!(
+            idx.resolve(&from, "Rustanium App#Head"),
+            Some("projects/app.md".to_string())
+        );
+        // Alias links participate in outgoing/backlinks like path links.
+        assert_eq!(idx.outgoing(&from), vec!["projects/app.md"]);
+        assert_eq!(
+            idx.backlinks(&"projects/app.md".to_string()),
+            vec!["home.md"]
+        );
+        assert_eq!(idx.unresolved(&from), vec!["missing"]);
+    }
+
+    #[test]
+    fn alias_matching_is_case_insensitive() {
+        let mut idx = Index::default();
+        idx.upsert(
+            &"projects/app.md".to_string(),
+            &parse_note("---\naliases: [Rusty]\n---\nBody\n"),
+        );
+        let from = "projects/app.md".to_string();
+        assert_eq!(idx.resolve(&from, "rusty"), Some("projects/app.md".to_string()));
+        assert_eq!(idx.resolve(&from, "RUSTY"), Some("projects/app.md".to_string()));
+        assert_eq!(idx.notes_by_alias("RuStY"), vec!["projects/app.md"]);
+        // Path/basename matching stays case-sensitive (existing rule).
+        assert_eq!(idx.resolve(&from, "APP"), None);
+        assert_eq!(idx.resolve(&from, "app"), Some("projects/app.md".to_string()));
+    }
+
+    #[test]
+    fn alias_ambiguous_resolves_none() {
+        let mut idx = Index::default();
+        idx.upsert(
+            &"a/one.md".to_string(),
+            &parse_note("---\naliases: [Shared]\n---\nOne\n"),
+        );
+        idx.upsert(
+            &"b/two.md".to_string(),
+            &parse_note("---\naliases: [shared]\n---\nTwo\n"),
+        );
+        let from = "a/one.md".to_string();
+        // Both notes are still listed (sorted), but resolve() cannot pick.
+        assert_eq!(
+            idx.notes_by_alias("SHARED"),
+            vec!["a/one.md", "b/two.md"]
+        );
+        assert_eq!(idx.resolve(&from, "Shared"), None);
+    }
+
+    #[test]
+    fn alias_precedence_path_and_basename_win() {
+        let mut idx = Index::default();
+        // Basename collision: "Rusty" is app's alias AND a note title.
+        idx.upsert(
+            &"projects/app.md".to_string(),
+            &parse_note("---\naliases: [Rusty]\n---\nApp\n"),
+        );
+        idx.upsert(&"Rusty.md".to_string(), &parse_note("Real Rusty note\n"));
+        let from = "Rusty.md".to_string();
+        assert_eq!(
+            idx.resolve(&from, "Rusty"),
+            Some("Rusty.md".to_string()),
+            "unique basename must beat another note's alias"
+        );
+        // Path collision: "folder/target" is an exact path AND an alias.
+        idx.upsert(
+            &"folder/target.md".to_string(),
+            &parse_note("Target\n"),
+        );
+        idx.upsert(
+            &"other.md".to_string(),
+            &parse_note("---\naliases: [folder/target]\n---\nOther\n"),
+        );
+        assert_eq!(
+            idx.resolve(&from, "folder/target"),
+            Some("folder/target.md".to_string()),
+            "exact path must beat another note's alias"
+        );
+    }
+
+    #[test]
+    fn alias_fallback_after_ambiguous_basename() {
+        // Basename "note" is ambiguous (a/ and b/); the unique alias wins
+        // as the fallback step after the failed basename step.
+        let mut idx = Index::default();
+        idx.register(&"a/note.md".to_string());
+        idx.register(&"b/note.md".to_string());
+        idx.upsert(
+            &"c/other.md".to_string(),
+            &parse_note("---\naliases: [note]\n---\nOther\n"),
+        );
+        let from = "c/other.md".to_string();
+        assert_eq!(idx.resolve(&from, "note"), Some("c/other.md".to_string()));
+    }
+
+    #[test]
+    fn aliases_of_and_notes_by_alias() {
+        let mut idx = Index::default();
+        idx.upsert(
+            &"b/app.md".to_string(),
+            &parse_note("---\naliases: [Rusty]\n---\nBody\n"),
+        );
+        idx.upsert(
+            &"a/app.md".to_string(),
+            &parse_note("---\naliases: [Rusty, App]\n---\nBody\n"),
+        );
+        idx.register(&"bare.md".to_string());
+        assert_eq!(idx.aliases_of(&"a/app.md".to_string()), vec!["Rusty", "App"]);
+        assert!(idx.aliases_of(&"bare.md".to_string()).is_empty());
+        assert!(idx.aliases_of(&"missing.md".to_string()).is_empty());
+        // Sorted by id regardless of upsert order; registered-only and
+        // unknown aliases claim nothing.
+        assert_eq!(idx.notes_by_alias("rusty"), vec!["a/app.md", "b/app.md"]);
+        assert_eq!(idx.notes_by_alias("app"), vec!["a/app.md"]);
+        assert!(idx.notes_by_alias("").is_empty());
+        assert!(idx.notes_by_alias("ghost").is_empty());
+    }
+
+    #[test]
+    fn alias_upsert_and_remove_update_resolution() {
+        let mut idx = Index::default();
+        idx.upsert(&"src.md".to_string(), &parse_note("[[Rusty]]"));
+        idx.upsert(&"app.md".to_string(), &parse_note("no aliases"));
+        let from = "src.md".to_string();
+        assert_eq!(idx.resolve(&from, "Rusty"), None);
+        assert!(idx.backlinks(&"app.md".to_string()).is_empty());
+        // Adding the alias via re-upsert must take effect (cache rebuild
+        // resolves through the alias fallback).
+        idx.upsert(
+            &"app.md".to_string(),
+            &parse_note("---\naliases: [Rusty]\n---\nBody\n"),
+        );
+        assert_eq!(idx.resolve(&from, "Rusty"), Some("app.md".to_string()));
+        assert_eq!(idx.backlinks(&"app.md".to_string()), vec!["src.md"]);
+        // Removing it again drops the alias with the note.
+        idx.upsert(&"app.md".to_string(), &parse_note("renamed, no aliases"));
+        assert_eq!(idx.resolve(&from, "Rusty"), None);
+        idx.upsert(
+            &"app.md".to_string(),
+            &parse_note("---\naliases: [Rusty]\n---\nBody\n"),
+        );
+        idx.remove(&"app.md".to_string());
+        assert_eq!(idx.resolve(&from, "Rusty"), None);
+        assert!(idx.notes_by_alias("Rusty").is_empty());
+    }
+
+    #[test]
+    fn rewrite_leaves_alias_links_untouched() {
+        // Renaming the note file must not rewrite [[Alias]] links: the
+        // alias is a logical name that survives the rename. Path/stem
+        // links to the old file are still rewritten as before.
+        let old_id = "projects/Rustanium App.md".to_string();
+        let new_id = "projects/Rustanium.md".to_string();
+        assert_eq!(
+            rewrite_links(
+                "[[Rusty]] [[projects/Rustanium App]] [[Rustanium App]] [x](Rusty.md)",
+                &old_id,
+                &new_id
+            ),
+            "[[Rusty]] [[projects/Rustanium]] [[Rustanium]] [x](Rusty.md)"
+        );
     }
 }
