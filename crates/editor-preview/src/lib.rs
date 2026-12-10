@@ -10,13 +10,18 @@
 //!    and [`preview_widget::preview_view_linked`] (clickable links),
 //!    rendering preview blocks as an iced column (caller wraps it in a
 //!    scrollable).
+//! 4. [`html`] — [`html::render_html`], rendering a note to a standalone
+//!    HTML document string for export (wikilinks become relative links).
 
 pub mod highlight;
+pub mod html;
 pub mod preview;
 pub mod preview_widget;
 
 pub use highlight::{
-    highlight_line_spans, to_format, MarkdownHighlighter, MarkdownSettings, MdHighlight,
+    highlight_line_spans, highlight_line_spans_with, to_format, MarkdownHighlighter,
+    MarkdownSettings, MdHighlight,
 };
+pub use html::{render_html, render_html_with_assets, MAX_IMAGE_BYTES, MAX_TOTAL_ASSET_BYTES};
 pub use preview::{render_preview, PreviewBlock, Span, SpanKind};
 pub use preview_widget::{preview_view, preview_view_linked};

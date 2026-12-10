@@ -18,4 +18,7 @@ path = "src/bin/demo-editor.rs"
 # wave-1 tiny-skia selection; the public API is renderer-agnostic since
 # both iced renderers use `iced::Font` as `Renderer::Font`).
 iced.workspace = true
-pulldown-cmark = "0.13"
+# `html` feature (push_html for src/html.rs) is already in pulldown-cmark
+# 0.13's default features; named explicitly so export does not silently
+# break if upstream defaults ever change.
+pulldown-cmark = { version = "0.13", features = ["html"] }

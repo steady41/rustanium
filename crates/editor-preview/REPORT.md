@@ -135,14 +135,19 @@ pub enum MdHighlight {
     Link,            // [text](url) whole construct
     Tag,             // #tag / #nested/tag (at start or after whitespace)
     Wikilink,        // [[Target]] / [[Target|Alias]] whole construct
+    BrokenLink,      // wikilink/embed whose target is in MarkdownSettings.unresolved
     Quote,           // > quote; base kind for the whole line
     ListMarker,      // "- ", "* ", "+ ", "1. ", "1) " incl. trailing spaces
     Plain,
 }
 
-/// Settings for MarkdownHighlighter. Empty unit struct.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct MarkdownSettings;
+/// Settings for MarkdownHighlighter. `unresolved` = raw wikilink targets
+/// (alias/heading stripped) that do not resolve; matching wikilinks and
+/// embeds highlight as BrokenLink. Markdown links are not checked.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MarkdownSettings {
+    pub unresolved: std::collections::HashSet<String>,
+}
 
 pub type Settings = MarkdownSettings;   // alias, iced_highlighter naming
 
@@ -261,7 +266,7 @@ use iced::widget::text_editor;
 // In view():
 text_editor(&content)
     .on_action(Message::Edit)
-    .highlight_with::<MarkdownHighlighter>(MarkdownSettings, to_format)
+    .highlight_with::<MarkdownHighlighter>(MarkdownSettings::default(), to_format)
 ```
 
 - **Turbofish is mandatory**: `highlight_with::<MarkdownHighlighter>(…)`.

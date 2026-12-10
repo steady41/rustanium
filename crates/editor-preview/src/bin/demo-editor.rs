@@ -69,7 +69,7 @@ fn view(state: &State) -> Element<'_, Message> {
     // (PlainText vs MarkdownHighlighter); both convert into Element.
     let editor: Element<'_, Message> = if state.highlight {
         editor
-            .highlight_with::<MarkdownHighlighter>(MarkdownSettings, to_format)
+            .highlight_with::<MarkdownHighlighter>(MarkdownSettings::default(), to_format)
             .into()
     } else {
         editor.into()

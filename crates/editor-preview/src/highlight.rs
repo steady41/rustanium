@@ -39,6 +39,7 @@
 //! non-overlapping, no gaps, first span starts at 0, last ends at
 //! `line.len()` (byte ranges). An empty line yields one `0..0` span.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use iced::advanced::text::highlighter::{Format, Highlighter};
@@ -64,18 +65,60 @@ pub enum MdHighlight {
     Tag,
     /// `[[Target]]` / `[[Target|Alias]]` (whole construct).
     Wikilink,
+    /// A wikilink (or embed) whose target is in
+    /// [`MarkdownSettings::unresolved`] — i.e. it points at a missing
+    /// note (whole construct, leading `!` of an embed included).
+    BrokenLink,
     /// Block-quote line (`> ...`); base kind for the whole line.
     Quote,
     /// List marker incl. following spaces: `- `, `* `, `+ `, `1. `, `1) `.
     ListMarker,
+    /// Find-in-note search hit: overlaid on top of the markdown spans by
+    /// [`MarkdownHighlighter`] when the settings carry a query. See
+    /// [`MarkdownSettings::query`] for matching semantics.
+    SearchMatch,
+    /// Occurrence of the word under the editor cursor (VS Code-style
+    /// occurrence highlight): whole-word, case-sensitive occurrences
+    /// overlaid between the markdown spans and any search hits — search
+    /// wins where they intersect. See [`MarkdownSettings::highlight_word`].
+    WordHighlight,
     /// Everything else.
     Plain,
 }
 
-/// Settings for [`MarkdownHighlighter`]. Empty: our tokenisation is fixed and
-/// all colour/font choices are made in [`to_format`] from the live theme.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct MarkdownSettings;
+/// Settings for [`MarkdownHighlighter`].
+///
+/// `unresolved` holds raw wikilink targets that do not resolve to a note
+/// in the vault, exactly as stored by the caller (the app passes
+/// `markdown_index::Index::unresolved` results: `RawLink.target` strings,
+/// i.e. alias/heading already stripped and trimmed). A wikilink or embed
+/// whose extracted target (same stripping, see `wikilink_target`) is in
+/// this set highlights as [`MdHighlight::BrokenLink`] instead of
+/// [`MdHighlight::Wikilink`]. Scope: wikilinks and embeds only — markdown
+/// links `[text](path)` are not checked (their targets are paths/URLs in
+/// a different namespace; a follow-up could extend this).
+/// `query` optionally carries a find-in-note search string; occurrences
+/// are overlaid as [`MdHighlight::SearchMatch`] (see [`overlay_search`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MarkdownSettings {
+    /// Optional find query; `None`/empty disables the search overlay.
+    /// Matching is **ASCII-case-insensitive only**: both line and query
+    /// are folded with `to_ascii_lowercase`, which maps only `A-Z` to
+    /// `a-z` and therefore preserves every byte offset. Non-ASCII
+    /// characters must match exactly (e.g. query `CAFÉ` matches `CAFÉ`
+    /// but not `café`). This restriction is deliberate: full Unicode
+    /// lowercasing can change byte lengths, which would complicate the
+    /// byte-range mapping back to the original line and risk the
+    /// span-partition invariant.
+    pub query: Option<String>,
+    pub unresolved: HashSet<String>,
+    /// Optional word-at-cursor occurrence highlight; `None`/empty disables
+    /// it. When set, whole-word, **case-sensitive** occurrences of this
+    /// exact string (bounded by non-word chars or line edges) are
+    /// overlaid as [`MdHighlight::WordHighlight`] — above the markdown
+    /// spans, below search hits (search wins on intersection).
+    pub highlight_word: Option<String>,
+}
 
 /// Alias matching the naming used by `iced_highlighter::Settings`.
 pub type Settings = MarkdownSettings;
@@ -112,6 +155,10 @@ pub type Settings = MarkdownSettings;
 /// - If the editor first feeds a line > 0 without feeding earlier lines
 ///   (e.g. only the visible region of a huge file), fence state for unseen
 ///   lines is assumed "outside a fence".
+/// - Optional find overlay ([`MarkdownSettings::query`]): ASCII-case-
+///   insensitive occurrences become [`MdHighlight::SearchMatch`] over
+///   whatever markdown spans they intersect (code spans and fenced lines
+///   included); non-ASCII characters match exactly only.
 #[derive(Debug, Clone)]
 pub struct MarkdownHighlighter {
     /// Index of the next line to be fed to `highlight_line`.
@@ -121,6 +168,15 @@ pub struct MarkdownHighlighter {
     /// `fence_before[i]` = `in_fence` at the start of line `i` (for lines
     /// already fed). Lines never fed are recorded as `false`.
     fence_before: Vec<bool>,
+    /// Broken-wikilink targets from the current settings (cloned on
+    /// `new`/`update`); membership decides `BrokenLink` vs `Wikilink`.
+    unresolved: HashSet<String>,
+    /// ASCII-lowercased find query from the current settings, if any.
+    /// Stored pre-folded so `highlight_line` folds only the line.
+    query_lower: Option<String>,
+    /// Word-at-cursor occurrence word from the current settings, if any
+    /// (kept verbatim: matching is case-sensitive).
+    word_highlight: Option<String>,
 }
 
 impl MarkdownHighlighter {
@@ -145,17 +201,26 @@ impl Highlighter for MarkdownHighlighter {
     type Highlight = MdHighlight;
     type Iterator<'a> = std::vec::IntoIter<(Range<usize>, MdHighlight)>;
 
-    fn new(_settings: &Self::Settings) -> Self {
+    fn new(settings: &Self::Settings) -> Self {
         Self {
             current: 0,
             in_fence: false,
             fence_before: Vec::new(),
+            unresolved: settings.unresolved.clone(),
+            query_lower: lower_query(settings.query.as_deref()),
+            word_highlight: lower_word(settings.highlight_word.as_deref()),
         }
     }
 
-    fn update(&mut self, _new_settings: &Self::Settings) {
-        // Settings are empty, but restart anyway so the editor re-feeds
-        // every line (same pattern as iced_highlighter).
+    fn update(&mut self, new_settings: &Self::Settings) {
+        // Adopt the new unresolved set and find query, and restart anyway
+        // so the editor re-feeds every line (same pattern as
+        // iced_highlighter). This is what makes a changed find query
+        // take effect: the *stored* query is replaced here, then lines
+        // re-feed from 0.
+        self.unresolved = new_settings.unresolved.clone();
+        self.query_lower = lower_query(new_settings.query.as_deref());
+        self.word_highlight = lower_word(new_settings.highlight_word.as_deref());
         self.reset_to(0);
     }
 
@@ -171,7 +236,19 @@ impl Highlighter for MarkdownHighlighter {
         }
         self.fence_before.push(self.in_fence);
 
-        let spans = highlight_line_spans(line, self.in_fence);
+        let spans = highlight_line_spans_with(line, self.in_fence, &self.unresolved);
+        // Overlay order (last wins per segment): markdown spans (broken
+        // wikilinks already tinted by the producer), then word-at-cursor
+        // occurrences, then find hits on top.
+        let spans = match &self.word_highlight {
+            Some(word) => overlay_word_highlight(spans, line, word),
+            None => spans,
+        };
+        // Search overlay last (wins over markdown/broken/word spans at overlaps).
+        let spans = match &self.query_lower {
+            Some(needle) => overlay_search(spans, line, needle),
+            None => spans,
+        };
         if is_fence_delimiter(line) {
             self.in_fence = !self.in_fence;
         }
@@ -203,17 +280,28 @@ fn push_span(
     spans.push((range, kind));
 }
 
-/// Highlight a single line, without any highlighter state except whether the
-/// line starts inside a fenced code block. Pure and directly testable; the
-/// caller is responsible for toggling the fence state on delimiter lines
-/// (see [`is_fence_delimiter`] behaviour inside [`MarkdownHighlighter`],
-/// which does this for you).
-///
-/// The returned spans partition `0..line.len()` exactly (byte ranges).
-/// For an empty line this is a single `0..0` span.
+/// Highlight a single line with no broken-wikilink knowledge (empty
+/// unresolved set). Kept for existing callers/tests; see
+/// [`highlight_line_spans_with`].
 pub fn highlight_line_spans(
     line: &str,
     in_fence: bool,
+) -> Vec<(Range<usize>, MdHighlight)> {
+    highlight_line_spans_with(line, in_fence, &HashSet::new())
+}
+
+/// Highlight a single line, without any highlighter state except whether the
+/// line starts inside a fenced code block and which wikilink targets are
+/// unresolved. Pure and directly testable; the caller is responsible for
+/// toggling the fence state on delimiter lines (see [`is_fence_delimiter`]
+/// behaviour inside [`MarkdownHighlighter`], which does this for you).
+///
+/// The returned spans partition `0..line.len()` exactly (byte ranges).
+/// For an empty line this is a single `0..0` span.
+pub fn highlight_line_spans_with(
+    line: &str,
+    in_fence: bool,
+    unresolved: &HashSet<String>,
 ) -> Vec<(Range<usize>, MdHighlight)> {
     let len = line.len();
     if in_fence || is_fence_delimiter(line) {
@@ -273,10 +361,135 @@ pub fn highlight_line_spans(
         }
     }
 
-    parse_inline(line, content_start, base, &mut spans);
+    parse_inline(line, content_start, base, unresolved, &mut spans);
     #[cfg(debug_assertions)]
     debug_assert_partition(line, &spans);
     spans
+}
+
+/// Normalise an optional settings query for overlay matching: empty
+/// disables the overlay; otherwise ASCII-fold (see [`MarkdownSettings`]).
+fn lower_query(query: Option<&str>) -> Option<String> {
+    query
+        .filter(|q| !q.is_empty())
+        .map(|q| q.to_ascii_lowercase())
+}
+
+/// Normalise the settings word for overlay matching: empty disables the
+/// overlay; otherwise kept verbatim (matching is case-sensitive).
+fn lower_word(word: Option<&str>) -> Option<String> {
+    word.filter(|w| !w.is_empty()).map(|w| w.to_string())
+}
+
+/// Overlay find matches on top of a line's markdown spans.
+///
+/// Searches `line` for `needle_lower` (already ASCII-lowercased by the
+/// caller) in its ASCII-lowercased form — ASCII folding preserves every
+/// byte offset, so match ranges found in the folded copy are valid byte
+/// ranges in the original `line` (non-ASCII bytes pass through both
+/// folds unchanged and must match exactly). Occurrences are
+/// non-overlapping, left-to-right (`match_indices`).
+///
+/// Each input span is split at match boundaries; the intersected pieces
+/// become [`MdHighlight::SearchMatch`] (adjacent pieces merge via
+/// [`push_span`]), all other pieces keep their kind. A match spanning
+/// several markdown spans (e.g. bold into plain, or inside code) works
+/// by per-span intersection. With no matches (or an empty line/needle)
+/// the input spans are returned unchanged. The output partitions
+/// `0..line.len()` exactly whenever the input did.
+fn overlay_search(
+    spans: Vec<(Range<usize>, MdHighlight)>,
+    line: &str,
+    needle_lower: &str,
+) -> Vec<(Range<usize>, MdHighlight)> {
+    if needle_lower.is_empty() || line.is_empty() {
+        return spans;
+    }
+    let lower = line.to_ascii_lowercase();
+    let matches: Vec<Range<usize>> = lower
+        .match_indices(needle_lower)
+        .map(|(start, matched)| start..start + matched.len())
+        .collect();
+    if matches.is_empty() {
+        return spans;
+    }
+    overlay_ranges(spans, &matches, MdHighlight::SearchMatch)
+}
+
+/// Split `spans` at `matches` boundaries, repainting intersected pieces
+/// with `kind` (adjacent same-kind pieces merge via [`push_span`]). The
+/// shared splitting core of the search and word overlays; with matching
+/// in the same sorted, non-overlapping order the output partitions
+/// `0..line.len()` whenever the input did.
+fn overlay_ranges(
+    spans: Vec<(Range<usize>, MdHighlight)>,
+    matches: &[Range<usize>],
+    kind: MdHighlight,
+) -> Vec<(Range<usize>, MdHighlight)> {
+    let mut out: Vec<(Range<usize>, MdHighlight)> = Vec::new();
+    for (range, span_kind) in spans {
+        let mut cur = range.start;
+        for m in matches {
+            if m.end <= range.start || m.start >= range.end {
+                continue;
+            }
+            let s = m.start.max(range.start);
+            let e = m.end.min(range.end);
+            if cur < s {
+                push_span(&mut out, cur..s, span_kind);
+            }
+            push_span(&mut out, s..e, kind);
+            cur = e;
+        }
+        if cur < range.end {
+            push_span(&mut out, cur..range.end, span_kind);
+        }
+    }
+    out
+}
+
+/// Overlay whole-word occurrences of `word` on top of a line's spans.
+///
+/// Matching is **case-sensitive** and whole-word: a hit must not be
+/// immediately preceded or followed by a word char (`char::is_alphanumeric`
+/// or `_`, Unicode-aware on the original line), so `Rust` hits in
+/// `Rust.` and `(Rust)` but not in `Rusty`, `xRust` or `_Rust`.
+/// Non-overlapping, left-to-right. With an empty word/line or no hits the
+/// input spans are returned unchanged.
+fn overlay_word_highlight(
+    spans: Vec<(Range<usize>, MdHighlight)>,
+    line: &str,
+    word: &str,
+) -> Vec<(Range<usize>, MdHighlight)> {
+    if word.is_empty() || line.is_empty() {
+        return spans;
+    }
+    let matches = word_occurrences(line, word);
+    if matches.is_empty() {
+        return spans;
+    }
+    overlay_ranges(spans, &matches, MdHighlight::WordHighlight)
+}
+
+/// Byte ranges of whole-word occurrences of `word` in `line`
+/// (case-sensitive; word chars are alphanumeric or `_`).
+fn word_occurrences(line: &str, word: &str) -> Vec<Range<usize>> {
+    fn is_word_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = line[from..].find(word) {
+        let s = from + rel;
+        let e = s + word.len();
+        let before_ok = prev_char(line, s).is_none_or(|c| !is_word_char(c));
+        let after_ok = line[e..].chars().next().is_none_or(|c| !is_word_char(c));
+        if before_ok && after_ok {
+            out.push(s..e);
+        }
+        from = e;
+    }
+    out
 }
 
 /// End byte index of a list marker starting at `indent`, markers include
@@ -314,12 +527,39 @@ fn prev_char(line: &str, i: usize) -> Option<char> {
     line[..i].chars().next_back()
 }
 
+/// Extract the lookup target from wikilink `content` (the text between
+/// `[[` and `]]`): strip the alias (`|…`) and heading (`#…`) parts and
+/// trim — mirroring how `markdown_index` stores `RawLink.target`, which
+/// is exactly what `MarkdownSettings::unresolved` contains. (preview.rs
+/// `parse_wikilink_content` does the same minus the heading split; the
+/// index semantics are the ones that must match set membership here.)
+fn wikilink_target(content: &str) -> &str {
+    let before_alias = match content.split_once('|') {
+        Some((target, _alias)) => target,
+        None => content,
+    };
+    let target = match before_alias.split_once('#') {
+        Some((target, _heading)) => target,
+        None => before_alias,
+    };
+    target.trim()
+}
+
+fn wikilink_highlight_kind(content: &str, unresolved: &HashSet<String>) -> MdHighlight {
+    if unresolved.contains(wikilink_target(content)) {
+        MdHighlight::BrokenLink
+    } else {
+        MdHighlight::Wikilink
+    }
+}
+
 /// Inline parsing of `line[start..]`, appending to `spans`. Plain segments
 /// get kind `base`; recognised inline constructs override it.
 fn parse_inline(
     line: &str,
     start: usize,
     base: MdHighlight,
+    unresolved: &HashSet<String>,
     spans: &mut Vec<(Range<usize>, MdHighlight)>,
 ) {
     let len = line.len();
@@ -354,6 +594,23 @@ fn parse_inline(
             continue;
         }
 
+        // Embed ![[target]] (whole construct incl. leading `!`).
+        if c == '!' && line[i..].starts_with("![[") {
+            if let Some(rel) = line[i + 3..].find("]]") {
+                let content = &line[i + 3..i + 3 + rel];
+                if !content.is_empty() && !content.contains('[') {
+                    let end = i + 3 + rel + 2;
+                    flush(spans, plain_start..i, base);
+                    push_span(spans, i..end, wikilink_highlight_kind(content, unresolved));
+                    i = end;
+                    plain_start = i;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
         if c == '[' {
             // Wikilink [[target]] / [[target|alias]]
             if line[i..].starts_with("[[") {
@@ -362,7 +619,11 @@ fn parse_inline(
                     if !content.is_empty() && !content.contains('[') {
                         let end = i + 2 + rel + 2;
                         flush(spans, plain_start..i, base);
-                        push_span(spans, i..end, MdHighlight::Wikilink);
+                        push_span(
+                            spans,
+                            i..end,
+                            wikilink_highlight_kind(content, unresolved),
+                        );
                         i = end;
                         plain_start = i;
                         continue;
@@ -530,7 +791,7 @@ fn debug_assert_partition(line: &str, spans: &[(Range<usize>, MdHighlight)]) {
 /// Map a [`MdHighlight`] to an iced [`Format`] using the active theme.
 ///
 /// This is the `to_format` argument for
-/// `TextEditor::highlight_with::<MarkdownHighlighter>(MarkdownSettings, to_format)`;
+/// `TextEditor::highlight_with::<MarkdownHighlighter>(MarkdownSettings::default(), to_format)`;
 /// it must be a plain `fn` pointer, so it cannot capture state.
 ///
 /// Mapping (theme = `theme.palette()`):
@@ -544,12 +805,16 @@ fn debug_assert_partition(line: &str, spans: &[(Range<usize>, MdHighlight)]) {
 /// | Code          | success         | `Font::MONOSPACE`                 |
 /// | Link          | primary         | `None`                            |
 /// | Wikilink      | primary         | Bold                              |
+/// | BrokenLink    | danger          | Italic                            |
 /// | Tag           | warning         | `None`                            |
 /// | Quote         | `None`          | Italic                            |
 /// | ListMarker    | primary         | `None`                            |
+/// | SearchMatch   | warning         | Bold                              |
+/// | WordHighlight | primary @ 55%   | none (inherit)                    |
 ///
 /// `Format` has only colour + font in iced 0.14, so Link/Wikilink get no
-/// underline.
+/// underline and search matches get no background fill — warning colour
+/// + bold is the strongest signal available.
 pub fn to_format(
     highlight: &MdHighlight,
     theme: &Theme,
@@ -586,6 +851,13 @@ pub fn to_format(
             color: Some(palette.primary),
             font: Some(font(Weight::Bold, Style::Normal)),
         },
+        // Danger red + italic: distinct from Wikilink (primary + bold)
+        // by both hue family and slant, so it stays recognisable even
+        // where the red/green-teal distinction is hard to see.
+        MdHighlight::BrokenLink => Format {
+            color: Some(palette.danger),
+            font: Some(font(Weight::Normal, Style::Italic)),
+        },
         MdHighlight::Tag => Format {
             color: Some(palette.warning),
             font: None,
@@ -597,6 +869,22 @@ pub fn to_format(
         MdHighlight::ListMarker => Format {
             color: Some(palette.primary),
             font: None,
+        },
+        MdHighlight::SearchMatch => Format {
+            color: Some(palette.warning),
+            font: Some(font(Weight::Bold, Style::Normal)),
+        },
+        MdHighlight::WordHighlight => Format {
+            // Subtle by design: primary at reduced alpha, no weight change
+            // — occurrence tint must stay visually distinct from (and
+            // weaker than) warning+Bold search hits painted over it.
+            color: Some(iced::Color::from_rgba(
+                palette.primary.r,
+                palette.primary.g,
+                palette.primary.b,
+                0.55,
+            )),
+            font: Some(Font::DEFAULT),
         },
     }
 }
@@ -620,7 +908,7 @@ after fence **yes**
 ";
 
     fn feed_all(md: &str) -> Vec<Vec<(Range<usize>, MdHighlight)>> {
-        let mut h = MarkdownHighlighter::new(&MarkdownSettings);
+        let mut h = MarkdownHighlighter::new(&MarkdownSettings::default());
         md.lines()
             .map(|line| h.highlight_line(line).collect())
             .collect()
@@ -656,7 +944,7 @@ after fence **yes**
 
     #[test]
     fn partition_holds_for_edge_lines() {
-        let mut h = MarkdownHighlighter::new(&MarkdownSettings);
+        let mut h = MarkdownHighlighter::new(&MarkdownSettings::default());
         for line in [
             "",
             "#",
@@ -726,7 +1014,7 @@ after fence **yes**
 
     #[test]
     fn change_line_rolls_back_fence_state() {
-        let mut h = MarkdownHighlighter::new(&MarkdownSettings);
+        let mut h = MarkdownHighlighter::new(&MarkdownSettings::default());
         let _ = h.highlight_line("```").collect::<Vec<_>>();
         let _ = h.highlight_line("inside").collect::<Vec<_>>();
         assert_eq!(h.current_line(), 2);
@@ -740,7 +1028,7 @@ after fence **yes**
 
     #[test]
     fn change_line_mid_document_keeps_prior_fence_state() {
-        let mut h = MarkdownHighlighter::new(&MarkdownSettings);
+        let mut h = MarkdownHighlighter::new(&MarkdownSettings::default());
         for line in ["```", "code", "more"] {
             let _ = h.highlight_line(line).collect::<Vec<_>>();
         }
@@ -785,6 +1073,359 @@ after fence **yes**
         assert_eq!(
             to_format(&MdHighlight::Quote, &theme).font.unwrap().style,
             Style::Italic
+        );
+
+        let search = to_format(&MdHighlight::SearchMatch, &theme);
+        assert_eq!(search.color, Some(palette.warning));
+        assert_eq!(search.font.unwrap().weight, Weight::Bold);
+
+        let word = to_format(&MdHighlight::WordHighlight, &theme);
+        assert_eq!(
+            word.color,
+            Some(iced::Color::from_rgba(
+                palette.primary.r,
+                palette.primary.g,
+                palette.primary.b,
+                0.55,
+            ))
+        );
+        assert_eq!(word.font, Some(Font::DEFAULT));
+    }
+
+    fn assert_partition(line: &str, spans: &[(Range<usize>, MdHighlight)]) {
+        let mut at = 0;
+        for (r, _) in spans {
+            assert_eq!(r.start, at, "gap/overlap in {line:?}");
+            at = r.end;
+        }
+        assert_eq!(at, line.len(), "incomplete coverage of {line:?}");
+    }
+
+    #[test]
+    fn broken_wikilink_covers_whole_construct() {
+        let unresolved = HashSet::from(["Missing Note".to_string()]);
+        let line = "see [[Missing Note]] ok";
+        let spans = highlight_line_spans_with(line, false, &unresolved);
+        assert_partition(line, &spans);
+        assert!(text_of(line, &spans, MdHighlight::BrokenLink).contains(&"[[Missing Note]]"));
+        assert!(text_of(line, &spans, MdHighlight::Wikilink).is_empty());
+    }
+
+    #[test]
+    fn resolved_wikilink_stays_wikilink() {
+        let line = "see [[Missing Note]] ok";
+        // Old entry point delegates with an empty unresolved set.
+        let spans = highlight_line_spans(line, false);
+        assert_partition(line, &spans);
+        assert!(text_of(line, &spans, MdHighlight::Wikilink).contains(&"[[Missing Note]]"));
+        assert!(text_of(line, &spans, MdHighlight::BrokenLink).is_empty());
+    }
+
+    #[test]
+    fn broken_wikilink_alias_and_heading_forms() {
+        let unresolved = HashSet::from(["Missing".to_string()]);
+        let line = "[[Missing|Label]] and [[Missing#Head]]";
+        let spans = highlight_line_spans_with(line, false, &unresolved);
+        assert_partition(line, &spans);
+        let broken = text_of(line, &spans, MdHighlight::BrokenLink);
+        assert!(broken.contains(&"[[Missing|Label]]"), "{broken:?}");
+        assert!(broken.contains(&"[[Missing#Head]]"), "{broken:?}");
+    }
+
+    #[test]
+    fn broken_embed_is_broken_link_whole_construct() {
+        // Embeds are in the unresolved set too (Index.unresolved
+        // includes embeds); the span covers the leading `!` as well.
+        let unresolved = HashSet::from(["Missing.png".to_string()]);
+        let line = "pic ![[Missing.png]] end";
+        let spans = highlight_line_spans_with(line, false, &unresolved);
+        assert_partition(line, &spans);
+        assert!(text_of(line, &spans, MdHighlight::BrokenLink).contains(&"![[Missing.png]]"));
+    }
+
+    #[test]
+    fn broken_link_to_format_is_danger_italic() {
+        let theme = Theme::Light;
+        let format = to_format(&MdHighlight::BrokenLink, &theme);
+        assert_eq!(format.color, Some(theme.palette().danger));
+        assert_eq!(format.font.unwrap().style, Style::Italic);
+    }
+
+    #[test]
+    fn highlighter_instance_uses_settings_unresolved() {
+        let settings = MarkdownSettings {
+            query: None,
+            unresolved: HashSet::from(["Missing".to_string()]),
+            highlight_word: None,
+        };
+        let mut h = MarkdownHighlighter::new(&settings);
+        let spans: Vec<_> = h.highlight_line("[[Missing]]").collect();
+        assert_eq!(spans, vec![(0..11, MdHighlight::BrokenLink)]);
+        // update() swaps the set (and restarts at line 0).
+        h.update(&MarkdownSettings::default());
+        let spans: Vec<_> = h.highlight_line("[[Missing]]").collect();
+        assert_eq!(spans, vec![(0..11, MdHighlight::Wikilink)]);
+    }
+
+    // -- find overlay (`overlay_search` / settings query) -------------------
+    //
+    // Semantics under test: ASCII-case-insensitive matching (non-ASCII
+    // exact), non-overlapping left-to-right, spans split at match
+    // boundaries, partition of 0..len preserved. The `Program`-level
+    // wiring (iced feeding lines/settings) is compile + manual only.
+    // (assert_partition above is shared with the broken-link tests.)
+
+    fn overlay(line: &str, needle_lower: &str) -> Vec<(Range<usize>, MdHighlight)> {
+        let spans = highlight_line_spans(line, false);
+        let out = overlay_search(spans, line, needle_lower);
+        assert_partition(line, &out);
+        out
+    }
+
+    #[test]
+    fn overlay_no_match_returns_spans_unchanged() {
+        let line = "hello **world**";
+        let base = highlight_line_spans(line, false);
+        assert_eq!(overlay_search(base.clone(), line, "zzz"), base);
+        // Empty query and query longer than the line: also unchanged.
+        assert_eq!(overlay_search(base.clone(), line, ""), base);
+        assert_eq!(
+            overlay_search(base.clone(), line, "hello **world** and more text"),
+            base
+        );
+        // Empty line keeps its single 0..0 span.
+        assert_eq!(
+            overlay_search(vec![(0..0, MdHighlight::Plain)], "", "x"),
+            vec![(0..0, MdHighlight::Plain)]
+        );
+    }
+
+    #[test]
+    fn overlay_match_at_start_and_end() {
+        let start = overlay("hello world", "hell");
+        assert_eq!(start[0], (0..4, MdHighlight::SearchMatch));
+        assert_eq!(start[1], (4..11, MdHighlight::Plain));
+        let end = overlay("hello world", "orld");
+        assert_eq!(end[0], (0..7, MdHighlight::Plain));
+        assert_eq!(end[1], (7..11, MdHighlight::SearchMatch));
+    }
+
+    #[test]
+    fn overlay_multiple_matches() {
+        let spans = overlay("aa aa aa", "aa");
+        assert_eq!(
+            spans,
+            vec![
+                (0..2, MdHighlight::SearchMatch),
+                (2..3, MdHighlight::Plain),
+                (3..5, MdHighlight::SearchMatch),
+                (5..6, MdHighlight::Plain),
+                (6..8, MdHighlight::SearchMatch),
+            ]
+        );
+    }
+
+    #[test]
+    fn overlay_splits_markdown_spans_and_spans_boundaries() {
+        // Inside bold: "**bold**", needle "ld" at bytes 4..6.
+        let bold = overlay("**bold**", "ld");
+        assert_eq!(
+            bold,
+            vec![
+                (0..4, MdHighlight::Bold),
+                (4..6, MdHighlight::SearchMatch),
+                (6..8, MdHighlight::Bold),
+            ]
+        );
+        // Spanning a span boundary: "**ab**cd", needle "b**c" at 3..7
+        // covers the bold tail, the closing markers and the plain head.
+        let spanning = overlay("**ab**cd", "b**c");
+        assert_eq!(
+            spanning,
+            vec![
+                (0..3, MdHighlight::Bold),
+                (3..7, MdHighlight::SearchMatch),
+                (7..8, MdHighlight::Plain),
+            ]
+        );
+        // Inside inline code.
+        let code = overlay("`code`", "cod");
+        assert_eq!(
+            code,
+            vec![(0..3, MdHighlight::SearchMatch), (3..6, MdHighlight::Code)]
+        );
+    }
+
+    #[test]
+    fn overlay_is_ascii_insensitive_but_non_ascii_exact() {
+        // ASCII folding: case differs only in ASCII letters -> matches.
+        let hits = overlay("Hello hello HELLO", "hello");
+        assert_eq!(text_of("Hello hello HELLO", &hits, MdHighlight::SearchMatch),
+                   vec!["Hello", "hello", "HELLO"]);
+        // Non-ASCII must match exactly: query "CAFÉ" ASCII-folds to
+        // "cafÉ" (É unchanged), so it hits only the É occurrence —
+        // NOT the "café" occurrences (é is a different byte sequence).
+        let line = "café CAFÉ café";
+        let hits = overlay(line, &"CAFÉ".to_ascii_lowercase());
+        assert_eq!(text_of(line, &hits, MdHighlight::SearchMatch), vec!["CAFÉ"]);
+        // And query "café" hits only the two lowercase occurrences.
+        let hits = overlay(line, "café");
+        assert_eq!(text_of(line, &hits, MdHighlight::SearchMatch),
+                   vec!["café", "café"]);
+    }
+
+    #[test]
+    fn highlighter_applies_settings_query_and_update_replaces_it() {
+        let settings = MarkdownSettings {
+            query: Some("WoR".to_string()),
+            unresolved: HashSet::new(),
+            highlight_word: None,
+        };
+        let mut h = MarkdownHighlighter::new(&settings);
+        let spans: Vec<_> = h.highlight_line("hello world").collect();
+        assert_partition("hello world", &spans);
+        assert_eq!(
+            text_of("hello world", &spans, MdHighlight::SearchMatch),
+            vec!["wor"]
+        );
+        // Clearing the query via update() removes the overlay.
+        h.update(&MarkdownSettings::default());
+        let spans: Vec<_> = h.highlight_line("hello world").collect();
+        assert!(text_of("hello world", &spans, MdHighlight::SearchMatch).is_empty());
+        // Empty-string query behaves like None.
+        let mut h = MarkdownHighlighter::new(&MarkdownSettings {
+            query: Some(String::new()),
+            unresolved: HashSet::new(),
+            highlight_word: None,
+        });
+        let spans: Vec<_> = h.highlight_line("hello world").collect();
+        assert!(text_of("hello world", &spans, MdHighlight::SearchMatch).is_empty());
+    }
+
+    // -- word-at-cursor overlay (`overlay_word_highlight`) -------------------
+    //
+    // Semantics under test: case-sensitive, whole-word (word chars are
+    // alphanumeric or `_`), split at markdown span boundaries, partition
+    // preserved, search overlay wins on intersection.
+
+    fn word_overlay(line: &str, word: &str) -> Vec<(Range<usize>, MdHighlight)> {
+        let spans = highlight_line_spans(line, false);
+        let out = overlay_word_highlight(spans, line, word);
+        assert_partition(line, &out);
+        out
+    }
+
+    #[test]
+    fn word_overlay_whole_word_boundaries() {
+        let line = "Rust rusty xRust Rustx _Rust Rust_ (Rust) Rust.";
+        let hits = word_overlay(line, "Rust");
+        assert_eq!(
+            text_of(line, &hits, MdHighlight::WordHighlight),
+            vec!["Rust", "Rust", "Rust"]
+        );
+        // Punctuation neighbours are boundaries.
+        let line = "code,code;code";
+        let hits = word_overlay(line, "code");
+        assert_eq!(
+            text_of(line, &hits, MdHighlight::WordHighlight),
+            vec!["code", "code", "code"]
+        );
+    }
+
+    #[test]
+    fn word_overlay_is_case_sensitive() {
+        let line = "Rust RUST rust";
+        assert_eq!(
+            text_of(line, &word_overlay(line, "Rust"), MdHighlight::WordHighlight),
+            vec!["Rust"]
+        );
+        assert_eq!(
+            text_of(line, &word_overlay(line, "rust"), MdHighlight::WordHighlight),
+            vec!["rust"]
+        );
+    }
+
+    #[test]
+    fn word_overlay_splits_bold_and_code_spans() {
+        assert_eq!(
+            word_overlay("**Rust** plain Rust", "Rust"),
+            vec![
+                (0..2, MdHighlight::Bold),
+                (2..6, MdHighlight::WordHighlight),
+                (6..8, MdHighlight::Bold),
+                (8..15, MdHighlight::Plain),
+                (15..19, MdHighlight::WordHighlight),
+            ]
+        );
+        assert_eq!(
+            word_overlay("`Rust` Rust", "Rust"),
+            vec![
+                (0..1, MdHighlight::Code),
+                (1..5, MdHighlight::WordHighlight),
+                (5..6, MdHighlight::Code),
+                (6..7, MdHighlight::Plain),
+                (7..11, MdHighlight::WordHighlight),
+            ]
+        );
+    }
+
+    #[test]
+    fn word_overlay_empty_and_no_match_noop() {
+        let line = "hello **world**";
+        let base = highlight_line_spans(line, false);
+        assert_eq!(overlay_word_highlight(base.clone(), line, ""), base);
+        assert_eq!(overlay_word_highlight(base.clone(), line, "zzz"), base);
+        assert_eq!(
+            overlay_word_highlight(vec![(0..0, MdHighlight::Plain)], "", "x"),
+            vec![(0..0, MdHighlight::Plain)]
+        );
+    }
+
+    #[test]
+    fn highlighter_word_settings_update_and_search_precedence() {
+        let settings = MarkdownSettings {
+            query: None,
+            unresolved: HashSet::new(),
+            highlight_word: Some("Rust".to_string()),
+        };
+        let mut h = MarkdownHighlighter::new(&settings);
+        let spans: Vec<_> = h.highlight_line("Rust rusty Rust").collect();
+        assert_partition("Rust rusty Rust", &spans);
+        assert_eq!(
+            text_of("Rust rusty Rust", &spans, MdHighlight::WordHighlight),
+            vec!["Rust", "Rust"]
+        );
+        // update() swaps the word (case-sensitive: only lowercase hits).
+        h.update(&MarkdownSettings {
+            query: None,
+            unresolved: HashSet::new(),
+            highlight_word: Some("rust".to_string()),
+        });
+        let spans: Vec<_> = h.highlight_line("Rust rust Rust").collect();
+        assert_eq!(
+            text_of("Rust rust Rust", &spans, MdHighlight::WordHighlight),
+            vec!["rust"]
+        );
+        // Clearing via update() removes the overlay; empty string = none.
+        h.update(&MarkdownSettings::default());
+        let spans: Vec<_> = h.highlight_line("Rust rust Rust").collect();
+        assert!(text_of("Rust rust Rust", &spans, MdHighlight::WordHighlight).is_empty());
+
+        // Precedence: search hits repaint over word hits where they
+        // intersect — with word == query, both occurrences are first
+        // painted WordHighlight, then repainted SearchMatch on top.
+        let settings = MarkdownSettings {
+            query: Some("code".to_string()),
+            unresolved: HashSet::new(),
+            highlight_word: Some("code".to_string()),
+        };
+        let mut h = MarkdownHighlighter::new(&settings);
+        let spans: Vec<_> = h.highlight_line("`code` code").collect();
+        assert_partition("`code` code", &spans);
+        assert!(text_of("`code` code", &spans, MdHighlight::WordHighlight).is_empty());
+        assert_eq!(
+            text_of("`code` code", &spans, MdHighlight::SearchMatch),
+            vec!["code", "code"]
         );
     }
 }
