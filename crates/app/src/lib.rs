@@ -149,6 +149,7 @@ pub enum Message {
     ToggleFolder(String),
     OpenTag(String),
     CreateNote,
+    OpenToday,
     RenameCurrent,
     DeleteCurrent,
     EditorAction(text_editor::Action),
@@ -358,6 +359,37 @@ fn renamed_id(old: &str) -> String {
         }
         _ => renamed,
     }
+}
+
+/// Convert days since 1970-01-01 (proleptic Gregorian) to `(year, month, day)`.
+/// Howard Hinnant's civil-from-days algorithm; pure and unit-tested, no
+/// date/time dependency. Handles negative days (pre-1970) too.
+fn ymd_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11], March = 0
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32; // [1, 12]
+    let year = if m <= 2 { y + 1 } else { y };
+    (year as i32, m, d)
+}
+
+/// Vault-root note id for "today": `YYYY-MM-DD.md` (Obsidian daily-note
+/// default). MVP uses the **UTC** date from `SystemTime`: std offers no local
+/// timezone offset and this patch adds no dependency (no chrono/time in
+/// tree). Near local midnight the UTC date can differ from the local date —
+/// switching to local time is a documented follow-up (see DAILY_NOTE.md).
+fn today_id() -> String {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0);
+    let (y, m, d) = ymd_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}.md")
 }
 
 // ---------------------------------------------------------------------------
@@ -628,6 +660,43 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 }
             }
         }
+        Message::OpenToday => {
+            // Search gating lives here, not in the subscription closure
+            // (which must stay non-capturing — see `subscription`): the
+            // Ctrl+Shift+D hotkey must not yank the user out of an active
+            // search, mirroring MoveSearchUp/Down gating in update. The
+            // sidebar button shares this message, so it is gated too while
+            // search is active (status line explains; Esc clears search).
+            if app.search_focused {
+                app.status = "finish search first (Esc) to open today's note".to_string();
+            } else if let Some(vault) = app.vault.clone() {
+                let id = today_id();
+                if app.files.contains(&id) {
+                    if open_note(app, &id) {
+                        clear_search(app);
+                    }
+                } else {
+                    // Exact date name via `create` (not create_unique): a
+                    // race with external creation surfaces as AlreadyExists,
+                    // in which case we fall through and just open the note.
+                    match vault.create(&id) {
+                        Ok(()) => {
+                            reindex(app);
+                            if open_note(app, &id) {
+                                clear_search(app);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            reindex(app);
+                            if open_note(app, &id) {
+                                clear_search(app);
+                            }
+                        }
+                        Err(e) => app.status = format!("create failed: {e}"),
+                    }
+                }
+            }
+        }
         Message::RenameCurrent => {
             if app.dirty && !save_current(app) {
                 // Aborted: renaming would strand unsaved edits.
@@ -837,7 +906,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
     task
 }
 
-/// Ctrl+B / Ctrl+Shift+B toggles, Ctrl+E preview, Ctrl+O search focus.
+/// Ctrl+B / Ctrl+Shift+B toggles, Ctrl+E preview, Ctrl+O search focus,
+/// Ctrl+Shift+D open-or-create today's daily note (our binding; Obsidian
+/// leaves its daily-note hotkey unbound by default).
 /// PollVault every 500ms while a vault is open; AutosaveTick every
 /// 200ms while dirty; graph Tick every 16ms only while the graph is
 /// visible and unsettled (mirrors E's demo gating, plus drag/pan
@@ -871,6 +942,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                         }
                         if c.eq_ignore_ascii_case("s") && !modifiers.shift() {
                             return Some(Message::SaveNow);
+                        }
+                        if c.eq_ignore_ascii_case("d") && modifiers.shift() {
+                            return Some(Message::OpenToday);
                         }
                     }
                     return None;
@@ -1072,6 +1146,8 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
             row![
                 text("Files").size(13).color(TEXT_MUTED),
                 ghost_button("+", false, Some(Message::CreateNote)),
+                // Text-only for now; calendar.svg icon is a design-pass follow-up.
+                ghost_button("Today", false, Some(Message::OpenToday)),
             ]
             .spacing(SPACE_8)
             .padding([0.0, SPACE_12]),
@@ -1305,4 +1381,33 @@ fn status_bar(app: &App) -> Element<'_, Message> {
     .height(28)
     .align_y(Alignment::Center)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ymd_from_days;
+
+    #[test]
+    fn ymd_from_days_known_dates() {
+        // (days since 1970-01-01, (year, month, day))
+        let cases = [
+            (0, (1970, 1, 1)),
+            (4, (1970, 1, 5)),
+            (11_016, (2000, 2, 29)),  // 2000 is a leap year
+            (19_782, (2024, 2, 29)),  // leap day
+            (20_797, (2026, 12, 10)), // audit date
+        ];
+        for (days, expected) in cases {
+            assert_eq!(ymd_from_days(days), expected, "days={days}");
+        }
+    }
+
+    #[test]
+    fn ymd_from_days_1900_is_not_a_leap_year() {
+        // 1900 is divisible by 100 but not 400: Feb has 28 days, so
+        // 1900-02-28 is immediately followed by 1900-03-01. Negative
+        // (pre-1970) days exercise the era floor-division path.
+        assert_eq!(ymd_from_days(-25_509), (1900, 2, 28));
+        assert_eq!(ymd_from_days(-25_508), (1900, 3, 1));
+    }
 }
