@@ -274,6 +274,7 @@ pub fn highlight_line_spans(
     }
 
     parse_inline(line, content_start, base, &mut spans);
+    #[cfg(debug_assertions)]
     debug_assert_partition(line, &spans);
     spans
 }
