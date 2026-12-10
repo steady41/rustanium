@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use editor_preview::{
@@ -23,8 +24,8 @@ use iced::keyboard::{
     key::{Code, Named, Physical},
     Key,
 };
-use iced::widget::{button, column, container, pane_grid, row, scrollable, text, text_editor, text_input};
-use iced::{Alignment, Element, Fill, Subscription, Task, Theme};
+use iced::widget::{button, column, container, mouse_area, pane_grid, row, scrollable, stack, text, text_editor, text_input};
+use iced::{Alignment, Color, Element, Fill, Point, Size, Subscription, Task, Theme};
 use markdown_index::{parse_note, HeadingInfo, Index, NoteId, ParsedNote};
 use switcher::{rank, Candidate, PaletteState, RecentNotes};
 use vault_core::{Vault, VaultEvent};
@@ -49,6 +50,21 @@ const GOTO_ID: iced::widget::Id = iced::widget::Id::new("rustanium-goto");
 const GRAPH_MIN_SCALE: f32 = 0.05;
 const GRAPH_MAX_SCALE: f32 = 8.0;
 const SEARCH_MAX_RESULTS: usize = 8;
+
+/// Every keyboard binding handled in `subscription()`/`update()`,
+/// sorted by key (integrity-test asserted). Ctrl+N / Ctrl+G are
+/// deliberately absent: not handled yet (A11Y R3 TODO).
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Ctrl+/", "Toggle this shortcuts panel"),
+    ("Ctrl+B", "Toggle file sidebar"),
+    ("Ctrl+E", "Switch editor / preview"),
+    ("Ctrl+O", "Focus search"),
+    ("Ctrl+S", "Save current note now"),
+    ("Ctrl+Shift+B", "Toggle inspector"),
+    ("Esc", "Clear search (or close this panel)"),
+    ("↑", "Previous search result"),
+    ("↓", "Next search result"),
+];
 
 // Editor font zoom (Ctrl+= / Ctrl+- / Ctrl+0). Bounds rationale: 10px is
 // still legible for dense editing, 32px is double the default without
@@ -190,6 +206,7 @@ pub enum CenterMode {
 pub struct App {
     pub show_left: bool,
     pub show_right: bool,
+    pub show_shortcuts: bool,
     pub panes: pane_grid::State<()>,
     // Vault + index.
     pub vault: Option<Vault>,
@@ -201,6 +218,13 @@ pub struct App {
     pub watcher: Option<Box<dyn std::any::Any + Send>>,
     pub files: Vec<String>,
     pub index: Index,
+    // Calendar mini-view: month currently shown (initialised from the
+    // UTC today via `today_ymd`) and dates that have a daily note.
+    // `daily_dates` is rebuilt in `reindex` from the scan ids via
+    // `daily_date_of` (basename match anywhere in the vault).
+    pub cal_year: i32,
+    pub cal_month: u32,
+    pub daily_dates: HashSet<(i32, u32, u32)>,
     /// Last parse per note, keyed by the scan's (mtime, len) at parse
     /// time. Lets `reindex` skip load+parse for unchanged notes
     /// (PERF.md finding (b)). Memory: duplicates the parses `Index`
@@ -250,6 +274,15 @@ pub struct App {
     pub graph_drag_idx: Option<usize>,
     pub graph_drag_world: (f32, f32),
     pub graph_pan_last: Option<(f32, f32)>,
+    // Editor context menu + geometry for its placement/clamping.
+    /// Open menu anchor in editor-relative points, if the menu is open.
+    pub context_menu: Option<Point>,
+    /// Last mouse position inside the editor (from MouseArea on_move);
+    /// the right-press message carries no position, so the menu opens
+    /// at this most-recent move position.
+    pub editor_mouse_pos: Option<Point>,
+    /// Last known window size (window resize events), for clamping.
+    pub window_size: Option<Size>,
 }
 
 #[derive(Debug, Clone)]
@@ -282,9 +315,20 @@ pub enum Message {
     JumpToHeading(usize),
     CreateNote,
     OpenToday,
+    CalPrevMonth,
+    CalNextMonth,
+    OpenDate(String),
     RenameCurrent,
     DeleteCurrent,
     EditorAction(text_editor::Action),
+    EditorMouseMoved(Point),
+    EditorContextMenuRequest,
+    ContextMenuCut,
+    ContextMenuCopy,
+    ContextMenuPaste,
+    ContextMenuSelectAll,
+    ClipboardText(Option<String>),
+    WindowResized(Size),
     /// Open the link under the editor cursor (Ctrl+. chord / button).
     OpenLinkAtCursor,
     /// Ctrl+G / goto-bar Close button: toggle the goto-line bar.
@@ -296,6 +340,8 @@ pub enum Message {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    ToggleShortcuts,
+    FlushSave,
     PollVault,
     AutosaveTick,
     Graph(GraphEvent),
@@ -360,9 +406,11 @@ pub fn new() -> App {
     }
 
     let (panes, _first_pane) = pane_grid::State::new(());
+    let (cal_year, cal_month, _today_day) = today_ymd();
     let mut app = App {
         show_left: true,
         show_right: true,
+        show_shortcuts: false,
         panes,
         vault,
         vault_path,
@@ -370,6 +418,9 @@ pub fn new() -> App {
         watcher,
         files: Vec::new(),
         index: Index::default(),
+        cal_year,
+        cal_month,
+        daily_dates: HashSet::new(),
         parsed_cache: HashMap::new(),
         collapsed: HashSet::new(),
         status: seed_error.or(vault_error).unwrap_or_default(),
@@ -392,6 +443,9 @@ pub fn new() -> App {
         tag_filter: None,
         recent: RecentNotes::new(),
         center: CenterMode::Editor,
+        context_menu: None,
+        editor_mouse_pos: None,
+        window_size: None,
         graph_data: None,
         graph_layout: None,
         graph_degrees: Vec::new(),
@@ -707,6 +761,12 @@ fn reindex(app: &mut App) {
         Ok(infos) => {
             // scan() sorts by id (vault-core); no re-sort here.
             app.files = infos.iter().map(|info| info.id.clone()).collect();
+            // Calendar funnel: `reindex` is the single place that rebuilds
+            // `app.files` from a vault scan, so `daily_dates` is recomputed
+            // here from the fresh ids (basename `YYYY-MM-DD.md` anywhere in
+            // the vault counts — see `daily_date_of`). On scan error the old
+            // set is kept, mirroring `app.files` retention above.
+            app.daily_dates = app.files.iter().filter_map(|id| daily_date_of(id)).collect();
             app.index = Index::default();
             let mut seen: HashSet<&str> = HashSet::with_capacity(infos.len());
             for info in &infos {
@@ -822,17 +882,154 @@ fn ymd_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
     (year as i32, m, d)
 }
 
+/// Inverse of `ymd_from_days`: Howard Hinnant's days-from-civil algorithm.
+/// Returns days since 1970-01-01 (proleptic Gregorian). Assumes a valid
+/// date (`month` 1..=12, `day` within the month); invalid inputs still
+/// produce an arithmetic result, so validators such as `daily_date_of`
+/// round-trip through `ymd_from_days` to reject them.
+fn days_from_ymd(year: i32, month: u32, day: u32) -> i64 {
+    let mut y = year as i64;
+    if month <= 2 {
+        y -= 1;
+    }
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400; // [0, 399]
+    let mp = if month > 2 {
+        month as i64 - 3 // March = 0
+    } else {
+        month as i64 + 9
+    }; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
+}
+
+/// Weekday for `days` since 1970-01-01: 0 = Sunday, ..., 6 = Saturday.
+/// Day 0 (1970-01-01) was a Thursday, hence the +4 offset; `rem_euclid`
+/// keeps the remainder positive for negative (pre-1970) days.
+fn weekday_from_days(days: i64) -> usize {
+    (days + 4).rem_euclid(7) as usize
+}
+
+/// English month names for the calendar header (January = month 1).
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+fn month_name(month: u32) -> &'static str {
+    MONTH_NAMES
+        .get(month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("?")
+}
+
+/// Next month with year rollover: (2026, 12) -> (2027, 1).
+/// Input is normalised arithmetically, so (2026, 13) also rolls over.
+fn next_month(year: i32, month: u32) -> (i32, u32) {
+    let total = year * 12 + (month as i32 - 1) + 1;
+    (total.div_euclid(12), (total.rem_euclid(12) + 1) as u32)
+}
+
+/// Previous month with year rollover: (2026, 1) -> (2025, 12).
+fn prev_month(year: i32, month: u32) -> (i32, u32) {
+    let total = year * 12 + (month as i32 - 1) - 1;
+    (total.div_euclid(12), (total.rem_euclid(12) + 1) as u32)
+}
+
+/// Monday-first 6x7 month grid: ALWAYS exactly 42 cells.
+/// The first cell is the Monday on/before the 1st, so the number of
+/// leading blanks is `(weekday_from_days(first) + 6) % 7` (weekday of
+/// the 1st converted from Sunday-first to Monday-first). Monday-first
+/// keeps the Mon-Fri work week in the first five columns and puts the
+/// weekend (Sa/Su) at the right edge. Days in month is derived from
+/// the first-of-month day difference, so leap Februaries fall out of
+/// `days_from_ymd` for free. An out-of-range `month` yields 42 blanks.
+fn month_grid(year: i32, month: u32) -> Vec<Option<u32>> {
+    let mut grid = vec![None; 42];
+    if !(1..=12).contains(&month) {
+        return grid;
+    }
+    let first = days_from_ymd(year, month, 1);
+    let offset = (weekday_from_days(first) + 6) % 7;
+    let (next_year, next_mon) = next_month(year, month);
+    let days_in_month = (days_from_ymd(next_year, next_mon, 1) - first) as u32;
+    for day in 1..=days_in_month {
+        grid[offset + (day as usize) - 1] = Some(day);
+    }
+    grid
+}
+
+/// Parse a strict daily-note date from a vault id. Decision: the
+/// **basename** decides, anywhere in the vault — `journal/2026-12-10.md`
+/// counts as a daily note for 2026-12-10, not just vault-root files.
+/// The basename must be exactly `YYYY-MM-DD.md` (4-2-2 digits, lowercase
+/// `.md`): manual digit checks, month 1..=12, and a round-trip
+/// `ymd_from_days(days_from_ymd(y, m, d)) == (y, m, d)` rejects impossible
+/// days such as 2026-02-30 or 2100-02-29 (2100 is not a leap year).
+fn daily_date_of(note_id: &str) -> Option<(i32, u32, u32)> {
+    let base = note_id.rsplit('/').next().unwrap_or(note_id);
+    let bytes = base.as_bytes();
+    if bytes.len() != 13
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'.'
+        || bytes[11] != b'm'
+        || bytes[12] != b'd'
+    {
+        return None;
+    }
+    let digit = |i: usize| -> Option<u32> {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            Some((b - b'0') as u32)
+        } else {
+            None
+        }
+    };
+    let year = digit(0)? * 1000 + digit(1)? * 100 + digit(2)? * 10 + digit(3)?;
+    let month = digit(5)? * 10 + digit(6)?;
+    let day = digit(8)? * 10 + digit(9)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let parsed = (year as i32, month, day);
+    if ymd_from_days(days_from_ymd(parsed.0, parsed.1, parsed.2)) == parsed {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+/// Today's date as `(year, month, day)` in **UTC** (see `today_id`).
+/// Extracted from `today_id` so the calendar can initialise its
+/// displayed month from the same clock reading logic (one definition
+/// of "today"; behaviour of `today_id` itself is unchanged).
+fn today_ymd() -> (i32, u32, u32) {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0);
+    ymd_from_days(days)
+}
+
 /// Vault-root note id for "today": `YYYY-MM-DD.md` (Obsidian daily-note
 /// default). MVP uses the **UTC** date from `SystemTime`: std offers no local
 /// timezone offset and this patch adds no dependency (no chrono/time in
 /// tree). Near local midnight the UTC date can differ from the local date —
 /// switching to local time is a documented follow-up (see DAILY_NOTE.md).
 fn today_id() -> String {
-    let days = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86_400) as i64)
-        .unwrap_or(0);
-    let (y, m, d) = ymd_from_days(days);
+    let (y, m, d) = today_ymd();
     format!("{y:04}-{m:02}-{d:02}.md")
 }
 
@@ -948,6 +1145,41 @@ fn create_today_note(vault: &Vault, daily_id: &str) -> std::io::Result<()> {
     vault.save(&daily_id.to_string(), &substituted)
 }
 
+/// Approximate menu (width, height) in points, for clamping.
+const CONTEXT_MENU_SIZE: (f32, f32) = (180.0, 120.0);
+
+/// (cut_enabled, copy_enabled) for the editor context menu: both need a
+/// non-empty selection. Paste is always enabled (clipboard contents are
+/// only known after the async read), as is Select All.
+fn context_actions_enabled(has_selection: bool) -> (bool, bool) {
+    (has_selection, has_selection)
+}
+
+/// Clamp a menu anchor so the menu stays inside `available` points:
+/// never negative, and pushed back by the menu size near the far edges.
+/// Pure and unit-tested; `available` itself is estimated in the view
+/// (window size minus sidebars/chrome), so this is best-effort.
+fn clamp_position(pos: Point, available: (f32, f32), menu: (f32, f32)) -> Point {
+    let max_x = (available.0 - menu.0).max(0.0);
+    let max_y = (available.1 - menu.1).max(0.0);
+    Point::new(pos.x.clamp(0.0, max_x), pos.y.clamp(0.0, max_y))
+}
+
+/// Estimated editor-pane size for menu clamping: last window size minus
+/// visible sidebars and a fixed allowance for top/status bars and pane
+/// padding. `None` until the first window-resize event arrives.
+fn editor_available_size(app: &App) -> Option<(f32, f32)> {
+    let size = app.window_size?;
+    let mut width = size.width;
+    if app.show_left {
+        width -= LEFT_WIDTH;
+    }
+    if app.show_right {
+        width -= RIGHT_WIDTH;
+    }
+    Some((width.max(0.0), (size.height - 72.0).max(0.0)))
+}
+
 // ---------------------------------------------------------------------------
 // Editor helpers
 // ---------------------------------------------------------------------------
@@ -1017,6 +1249,39 @@ fn fallback_heading_infos(text: &str, headings: &[String]) -> Vec<HeadingInfo> {
         });
     }
     out
+}
+
+/// Whether a blur flush should save now: the active note is dirty,
+/// one is open, and no external change is pending (the autosave
+/// guard — a blur must not silently overwrite disk edits; only
+/// Ctrl+S/`SaveNow` may, same as `AutosaveTick`).
+fn should_flush(dirty: bool, has_current: bool, external_changed: bool) -> bool {
+    dirty && has_current && !external_changed
+}
+
+/// Map a window event to a flush request. Only `Unfocused` (window
+/// lost focus: alt-tab, click-away, taskbar switch) maps — save-flush
+/// on blur is the reliable trigger. `CloseRequested` is deliberately
+/// NOT mapped: under iced's default `exit_on_close_request = true`,
+/// iced_winit handles it internally and never broadcasts it to
+/// subscriptions (see SAVE_FLUSH.md / patch notes).
+fn flush_message_for_window(event: &iced::window::Event) -> Option<Message> {
+    match event {
+        iced::window::Event::Unfocused => Some(Message::FlushSave),
+        _ => None,
+    }
+}
+
+/// `iced::event::listen_with` adapter (plain `fn` item, as required).
+fn window_flush_message(
+    event: iced::event::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::event::Event::Window(window_event) => flush_message_for_window(&window_event),
+        _ => None,
+    }
 }
 
 fn save_current(app: &mut App) -> bool {
@@ -1344,6 +1609,67 @@ fn clear_search(app: &mut App) {
     rebuild_search(app);
 }
 
+/// Open-or-create a daily note by exact id, shared by the Today button /
+/// hotkey (`OpenToday`, id from `today_id()`) and calendar day clicks
+/// (`OpenDate`, id validated by `daily_date_of` first). Mirrors the
+/// daily-note handler exactly: exact-name creation via
+/// `create_today_note` (not `create_unique`; applies
+/// Templates/Daily.md when present, empty otherwise — the landed
+/// daily-template behaviour, adapted at pre-port time from the
+/// calendar patch's original plain-`create` base), reindex then open;
+/// an `AlreadyExists` race also reindexes and opens.
+/// Precedence when several files share a date: the exact (root) id wins,
+/// else the first vault file whose basename is that date (a nested daily
+/// such as `journal/2026-12-10.md` counts, per `daily_date_of`) is opened
+/// instead of creating a duplicate root note; only when no file has the
+/// date is the root id created. Search gating stays in the `OpenToday`
+/// handler (hotkey safety); this helper clears search on success like
+/// `OpenFile`/`CreateNote`. With no vault open this is a silent no-op,
+/// exactly as the previous `OpenToday` handler behaved.
+fn open_or_create_daily(app: &mut App, date_id: &str) {
+    let Some(vault) = app.vault.clone() else {
+        return;
+    };
+    if app.files.iter().any(|f| f.as_str() == date_id) {
+        if open_note(app, date_id) {
+            clear_search(app);
+        }
+        return;
+    }
+    if let Some(date) = daily_date_of(date_id) {
+        if let Some(existing) = app
+            .files
+            .iter()
+            .find(|f| daily_date_of(f.as_str()) == Some(date))
+            .cloned()
+        {
+            if open_note(app, &existing) {
+                clear_search(app);
+            }
+            return;
+        }
+    }
+    // Exact date name (not create_unique) via `create_today_note`:
+    // applies Templates/Daily.md when present and otherwise creates
+    // the note empty; a race with external creation surfaces as
+    // AlreadyExists, in which case we fall through and just open it.
+    match create_today_note(&vault, date_id) {
+        Ok(()) => {
+            reindex(app);
+            if open_note(app, date_id) {
+                clear_search(app);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            reindex(app);
+            if open_note(app, date_id) {
+                clear_search(app);
+            }
+        }
+        Err(e) => app.status = format!("create failed: {e}"),
+    }
+}
+
 /// Recompute dropdown rows: exact tag IDs when a tag filter is
 /// active (gap-analysis fix: never route tag clicks through the
 /// title-only fuzzy ranker), recency-ordered for an empty query,
@@ -1443,8 +1769,55 @@ fn reconcile_focus(flag: &mut bool, focused: bool) {
 }
 
 pub fn update(app: &mut App, message: Message) -> Task<Message> {
+    // Shortcuts overlay open: only Esc (arrives as ClearSearch) and
+    // Ctrl+/ (ToggleShortcuts) act; other keyboard-shortcut messages
+    // are swallowed. Non-keyboard messages (polls, autosave, graph,
+    // editor actions) fall through untouched. Mirrors the
+    // search-focus gating pattern used for the switcher below.
+    if app.show_shortcuts {
+        match &message {
+            Message::ToggleShortcuts | Message::ClearSearch => {
+                app.show_shortcuts = false;
+                return Task::none();
+            }
+            Message::ToggleLeft
+            | Message::ToggleRight
+            | Message::TogglePreview
+            | Message::FocusSearch
+            | Message::MoveSearchUp
+            | Message::MoveSearchDown => return Task::none(),
+            _ => {}
+        }
+    }
+    // Editor context menu lifecycle: almost any message closes it. Left
+    // clicks/drags in the editor arrive as EditorAction (the wrapping
+    // MouseArea never sees them — the editor captures clicks first), so
+    // they are handled here rather than via mouse_area on_press.
+    if app.context_menu.is_some() {
+        let editor_click_or_drag = matches!(
+            message,
+            Message::EditorAction(
+                text_editor::Action::Click(_) | text_editor::Action::Drag(_)
+            )
+        );
+        let keep_open = matches!(
+            message,
+            Message::ContextMenuCut
+                | Message::ContextMenuCopy
+                | Message::ContextMenuPaste
+                | Message::ContextMenuSelectAll
+                | Message::ClipboardText(_)
+                | Message::EditorMouseMoved(_)
+                | Message::EditorContextMenuRequest
+                | Message::WindowResized(_)
+        );
+        if editor_click_or_drag || !keep_open {
+            app.context_menu = None;
+        }
+    }
     let mut task = Task::none();
     match message {
+        Message::ToggleShortcuts => app.show_shortcuts = !app.show_shortcuts,
         Message::ToggleLeft => app.show_left = !app.show_left,
         Message::ToggleRight => app.show_right = !app.show_right,
         Message::TogglePreview => {
@@ -1560,12 +1933,15 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::ClearSearch => {
             // Escape precedence (subscription maps Escape here
-            // unconditionally; gating lives in update): an open goto bar
-            // consumes the first Escape, then find bar (when that patch
-            // lands: goto > find > search), then the switcher clears.
+            // unconditionally; gating lives in update): shortcuts
+            // overlay (prelude above) > goto bar > context menu >
+            // search. (A future find bar slots goto > find >
+            // context > search; zen after all of those.)
             if app.goto_open {
                 app.goto_open = false;
                 task = iced::widget::operation::focus(EDITOR_ID);
+            } else if app.context_menu.is_some() {
+                app.context_menu = None;
             } else if app.search_focused || !app.search_query.is_empty() {
                 clear_search(app);
                 // Escape while searching: hand keyboard focus back to the
@@ -1657,37 +2033,31 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             // search, mirroring MoveSearchUp/Down gating in update. The
             // sidebar button shares this message, so it is gated too while
             // search is active (status line explains; Esc clears search).
+            // Calendar day clicks (`OpenDate`) are deliberate mouse
+            // navigation like `OpenFile`, so they are not gated here.
             if app.search_focused {
                 app.status = "finish search first (Esc) to open today's note".to_string();
-            } else if let Some(vault) = app.vault.clone() {
+            } else {
                 let id = today_id();
-                if app.files.contains(&id) {
-                    if open_note(app, &id) {
-                        clear_search(app);
-                    }
-                } else {
-                    // Exact date name (not create_unique). `create_today_note`
-                    // applies Templates/Daily.md when present (see its docs)
-                    // and otherwise creates the note empty; a race with
-                    // external creation surfaces as AlreadyExists, in which
-                    // case we fall through and just open the note.
-                    match create_today_note(&vault, &id) {
-                        Ok(()) => {
-                            reindex(app);
-                            if open_note(app, &id) {
-                                clear_search(app);
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                            reindex(app);
-                            if open_note(app, &id) {
-                                clear_search(app);
-                            }
-                        }
-                        Err(e) => app.status = format!("create failed: {e}"),
-                    }
-                }
+                open_or_create_daily(app, &id);
             }
+        }
+        Message::OpenDate(id) => {
+            if daily_date_of(&id).is_none() {
+                app.status = format!("not a daily-note date: {id}");
+            } else {
+                open_or_create_daily(app, &id);
+            }
+        }
+        Message::CalPrevMonth => {
+            let (year, month) = prev_month(app.cal_year, app.cal_month);
+            app.cal_year = year;
+            app.cal_month = month;
+        }
+        Message::CalNextMonth => {
+            let (year, month) = next_month(app.cal_year, app.cal_month);
+            app.cal_year = year;
+            app.cal_month = month;
         }
         Message::RenameCurrent => {
             if app.dirty && !save_current(app) {
@@ -1813,6 +2183,95 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::OpenLinkAtCursor => {
             open_link_at_cursor(app);
+        }
+        Message::EditorMouseMoved(pos) => {
+            app.editor_mouse_pos = Some(pos);
+        }
+        Message::EditorContextMenuRequest => {
+            // Right-press carries no position in iced's MouseArea, so the
+            // anchor is the most recent move position inside the editor.
+            // A fresh right-click while open simply re-anchors here.
+            if let Some(pos) = app.editor_mouse_pos {
+                app.context_menu = Some(pos);
+            }
+        }
+        Message::ContextMenuCut => {
+            app.context_menu = None;
+            if app.current_id.is_some() {
+                if let Some(selected) = app.content.selection().filter(|s| !s.is_empty()) {
+                    task = iced::clipboard::write(selected);
+                }
+                // Edit::Delete removes the selection (same pairing the
+                // text_editor's own Cut binding uses).
+                let before = app.content.text();
+                app.content.perform(text_editor::Action::Edit(
+                    text_editor::Edit::Delete,
+                ));
+                if app.content.text() != before {
+                    app.dirty = true;
+                    app.last_edit = Some(Instant::now());
+                    refresh_derived(app);
+                }
+            }
+        }
+        Message::ContextMenuCopy => {
+            app.context_menu = None;
+            if let Some(selected) = app.content.selection().filter(|s| !s.is_empty()) {
+                let n = selected.chars().count();
+                task = iced::clipboard::write(selected);
+                app.status = format!("copied {n} chars");
+            }
+        }
+        Message::ContextMenuPaste => {
+            app.context_menu = None;
+            task = iced::clipboard::read().map(Message::ClipboardText);
+        }
+        Message::ContextMenuSelectAll => {
+            app.context_menu = None;
+            if app.current_id.is_some() {
+                app.content
+                    .perform(text_editor::Action::SelectAll);
+            }
+        }
+        Message::ClipboardText(text) => {
+            match text {
+                Some(text) if app.current_id.is_some() && app.center == CenterMode::Editor => {
+                    let before = app.content.text();
+                    app.content.perform(text_editor::Action::Edit(
+                        text_editor::Edit::Paste(Arc::new(text.clone())),
+                    ));
+                    if app.content.text() != before {
+                        app.dirty = true;
+                        app.last_edit = Some(Instant::now());
+                        refresh_derived(app);
+                        app.status = format!("pasted {} chars", text.chars().count());
+                    }
+                }
+                Some(_) => {
+                    app.status = "paste cancelled: no note open in Editor".to_string();
+                }
+                None => {
+                    app.status = "paste: clipboard has no text".to_string();
+                }
+            }
+        }
+        Message::WindowResized(size) => {
+            app.window_size = Some(size);
+        }
+        Message::FlushSave => {
+            // Window blurred (alt-tab / click-away): flush the pending
+            // edit immediately instead of waiting out the 600ms
+            // debounce, so closing/sleeping/switching right after
+            // typing doesn't lose the tail. Same save path (and
+            // failure logging/status) as the autosave tick; a no-op
+            // when clean. CloseRequested never reaches update under
+            // the default exit_on_close_request=true — see
+            // SAVE_FLUSH.md for the vetoable-close follow-up.
+            if should_flush(app.dirty, app.current_id.is_some(), app.external_changed) {
+                save_current(app);
+            } else if app.dirty && app.current_id.is_some() && app.external_changed {
+                logging::log_line("blur flush skipped: external change pending (Ctrl+S to overwrite)");
+            }
         }
         Message::SaveNow => {
             // Explicit overwrite: local buffer wins over disk edits.
@@ -1996,6 +2455,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
 /// leaves its daily-note hotkey unbound by default),
 /// Ctrl+= / Ctrl+- / Ctrl+0 editor zoom (also numpad forms via the
 /// physical key code; mapping in `zoom_action_for`).
+/// Also tracks window resizes (context-menu clamping) from startup.
 /// PollVault every 500ms while a vault is open; AutosaveTick every
 /// 200ms while dirty; graph Tick every 16ms only while the graph is
 /// visible and unsettled (mirrors E's demo gating, plus drag/pan
@@ -2014,7 +2474,15 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                 ..
             } => {
                 if modifiers.control() {
+                    // Ctrl+/ may arrive as the named Slash key or as
+                    // the locale character "/" ("?" with Shift held).
+                    if let Key::Named(Named::Slash) = key.as_ref() {
+                        return Some(Message::ToggleShortcuts);
+                    }
                     if let Key::Character(c) = key.as_ref() {
+                        if c == "/" || c == "?" {
+                            return Some(Message::ToggleShortcuts);
+                        }
                         if c.eq_ignore_ascii_case("b") {
                             return Some(if modifiers.shift() {
                                 Message::ToggleRight
@@ -2126,6 +2594,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
         }
     })];
 
+    subs.push(
+        iced::window::resize_events().map(|(_id, size)| Message::WindowResized(size)),
+    );
     if app.vault.is_some() {
         subs.push(iced::time::every(Duration::from_millis(500)).map(|_| Message::PollVault));
     }
@@ -2144,6 +2615,10 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                 .map(|_| Message::Graph(GraphEvent::Tick)),
         );
     }
+    // Blur flush: save pending edits as soon as the window loses
+    // focus (see `window_flush_message`). Always-on subscription;
+    // the handler no-ops when clean.
+    subs.push(iced::event::listen_with(window_flush_message));
     Subscription::batch(subs)
 }
 
@@ -2165,8 +2640,49 @@ pub fn view(app: &App) -> Element<'_, Message> {
         middle = middle.push(right_inspector(app));
     }
 
-    column![top_bar(app), middle, status_bar(app)]
+    let base = column![top_bar(app), middle, status_bar(app)].height(Fill);
+    if app.show_shortcuts {
+        stack![base, shortcuts_overlay()].into()
+    } else {
+        base.into()
+    }
+}
+
+/// Dimmed centered panel listing `SHORTCUTS`. Minimal local overlay
+/// code (no shared palette helper exists yet — dedupe when the
+/// floating palette lands). `container` has no `on_press` in iced
+/// 0.14, so there is no click-outside-to-close; Esc / Ctrl+/ /
+/// Close button dismiss it.
+fn shortcuts_overlay() -> Element<'_, Message> {
+    let mut rows =
+        column![text("Keyboard shortcuts").size(16).color(TEXT_PRIMARY)].spacing(SPACE_8);
+    for (key, action) in SHORTCUTS {
+        rows = rows.push(
+            row![
+                text(*key).size(13).color(TEXT_MUTED).width(140),
+                text(*action).size(13).color(TEXT_PRIMARY),
+            ]
+            .spacing(SPACE_12),
+        );
+    }
+    rows = rows
+        .push(text("Esc to close").size(12).color(TEXT_MUTED))
+        .push(
+            button(text("Close").size(13))
+                .style(theme::nav_button_style(false))
+                .padding([SPACE_4, SPACE_8])
+                .on_press(Message::ToggleShortcuts),
+        );
+    let card = container(rows)
+        .width(480)
+        .padding(SPACE_16)
+        .style(|_| theme::panel(theme::SURFACE_FLOATING));
+    container(card)
+        .width(Fill)
         .height(Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(|_| container::Style::default().background(Color::from_rgba8(0, 0, 0, 0.35)))
         .into()
 }
 
@@ -2190,6 +2706,34 @@ fn ghost_button<'a>(
 /// lives in the top bar, which is always rendered (sidebar toggles do
 /// not unmount it), so its widget-tree focus state persists across
 /// sidebar show/hide.
+/// The editor right-click menu card (Cut / Copy / Paste / Select All).
+/// Cut/Copy are disabled without a selection; Paste is always enabled
+/// (clipboard contents are unknown until the async read returns).
+fn context_menu_card(app: &App) -> Element<'_, Message> {
+    let has_selection = app
+        .content
+        .selection()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    let (cut_enabled, copy_enabled) = context_actions_enabled(has_selection);
+    let item = |label: &str, on_press: Option<Message>| {
+        ghost_button(label, false, on_press).width(Fill)
+    };
+    container(
+        column![
+            item("Cut", cut_enabled.then_some(Message::ContextMenuCut)),
+            item("Copy", copy_enabled.then_some(Message::ContextMenuCopy)),
+            item("Paste", Some(Message::ContextMenuPaste)),
+            item("Select All", Some(Message::ContextMenuSelectAll)),
+        ]
+        .spacing(SPACE_4)
+        .width(164.0),
+    )
+    .padding(SPACE_8)
+    .style(|_| theme::panel(SURFACE_SIDEBAR))
+    .into()
+}
+
 fn top_bar(app: &App) -> Element<'_, Message> {
     row![
         ghost_button("Files", app.show_left, Some(Message::ToggleLeft)),
@@ -2251,6 +2795,70 @@ fn tree_rows(app: &App) -> Vec<TreeRow> {
         }
     }
     rows
+}
+
+/// Calendar mini-view for the left sidebar, below the file tree:
+/// month header (`<` / "December 2026" / `>`), Monday-first weekday
+/// header, then the 6x7 `month_grid`. A day with a daily note gets the
+/// accent-soft wash (`nav_button_style(true)` uses `ACCENT_SOFT` in
+/// theme.rs); today additionally gets accent bold text. Clicking a day
+/// opens-or-creates its root daily note. Cell sizing is deliberately
+/// simple fixed padding — visual polish is a design-wiring follow-up.
+fn calendar_view(app: &App) -> Element<'_, Message> {
+    let grid = month_grid(app.cal_year, app.cal_month);
+    let today = daily_date_of(&today_id());
+    let mut cal = column![].spacing(SPACE_4).padding([0.0, SPACE_12]);
+    cal = cal.push(
+        row![
+            ghost_button("<", false, Some(Message::CalPrevMonth)),
+            text(format!("{} {}", month_name(app.cal_month), app.cal_year))
+                .size(13)
+                .color(TEXT_PRIMARY)
+                .width(Fill),
+            ghost_button(">", false, Some(Message::CalNextMonth)),
+        ]
+        .spacing(SPACE_8)
+        .align_y(Alignment::Center),
+    );
+    let mut weekday_row = row![].spacing(SPACE_4);
+    for label in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] {
+        weekday_row = weekday_row.push(text(label).size(12).color(TEXT_MUTED).width(Fill));
+    }
+    cal = cal.push(weekday_row);
+    for week in grid.chunks(7) {
+        let mut week_row = row![].spacing(SPACE_4);
+        for cell in week {
+            match cell {
+                None => {
+                    week_row = week_row.push(text("").size(12).width(Fill));
+                }
+                Some(day) => {
+                    let date = (app.cal_year, app.cal_month, *day);
+                    let has_daily = app.daily_dates.contains(&date);
+                    let is_today = today == Some(date);
+                    let mut label = text(day.to_string()).size(12);
+                    if is_today {
+                        label = label.color(ACCENT).font(iced::Font {
+                            weight: iced::font::Weight::Bold,
+                            ..iced::Font::DEFAULT
+                        });
+                    }
+                    week_row = week_row.push(
+                        button(label)
+                            .width(Fill)
+                            .style(theme::nav_button_style(has_daily))
+                            .padding([SPACE_4, SPACE_4])
+                            .on_press(Message::OpenDate(format!(
+                                "{:04}-{:02}-{:02}.md",
+                                app.cal_year, app.cal_month, *day
+                            ))),
+                    );
+                }
+            }
+        }
+        cal = cal.push(week_row);
+    }
+    cal.into()
 }
 
 fn left_sidebar(app: &App) -> Element<'_, Message> {
@@ -2325,6 +2933,8 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
             .padding([0.0, SPACE_12]),
         )
         .push(scrollable(files_col).height(Fill))
+        // Calendar mini-view below the file tree, above Rename/Delete.
+        .push(calendar_view(app))
         .push(
             row![
                 ghost_button(
@@ -2405,28 +3015,58 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                         .into()
                 }
             }
-            CenterMode::Editor => container(
-                text_editor(&app.content)
-                    .id(EDITOR_ID)
-                    .placeholder("Write markdown…")
-                    .on_action(Message::EditorAction)
-                    .highlight_with::<MarkdownHighlighter>(
-                        MarkdownSettings {
-                            query: None,
-                            unresolved: std::collections::HashSet::new(),
-                            highlight_word: None,
-                        },
-                        to_format,
-                    )
-                    .style(theme::editor_style)
-                    .size(app.editor_font_size)
-                    .height(Fill),
-            )
-            .padding(SPACE_12)
-            .width(Fill)
-            .height(Fill)
-            .style(|_| theme::panel(SURFACE_CANVAS))
-            .into(),
+            CenterMode::Editor => {
+                // MouseArea wraps (never replaces) the editor: it updates
+                // the child first and only sees events the editor did not
+                // capture, so text selection/drag/clicks are unaffected.
+                // Right-presses are ignored by the editor, so they reach
+                // on_right_press here. Anchors are editor-relative.
+                // (a11y .id/.style lines preserved from the landed tree.)
+                let editor = mouse_area(
+                    text_editor(&app.content)
+                        .id(EDITOR_ID)
+                        .placeholder("Write markdown…")
+                        .on_action(Message::EditorAction)
+                        .highlight_with::<MarkdownHighlighter>(
+                            MarkdownSettings {
+                                query: None,
+                                unresolved: std::collections::HashSet::new(),
+                                highlight_word: None,
+                            },
+                            to_format,
+                        )
+                        .style(theme::editor_style)
+                        .size(app.editor_font_size)
+                        .height(Fill),
+                )
+                .on_move(|pos| Message::EditorMouseMoved(pos))
+                .on_right_press(Message::EditorContextMenuRequest);
+                let base: Element<'_, Message> = container(editor)
+                    .padding(SPACE_12)
+                    .width(Fill)
+                    .height(Fill)
+                    .style(|_| theme::panel(SURFACE_CANVAS))
+                    .into();
+                match app.context_menu {
+                    Some(anchor) => {
+                        let pos = match editor_available_size(app) {
+                            Some(available) => {
+                                clamp_position(anchor, available, CONTEXT_MENU_SIZE)
+                            }
+                            None => anchor,
+                        };
+                        stack![
+                            base,
+                            container(context_menu_card(app))
+                                .width(Fill)
+                                .height(Fill)
+                                .padding([pos.y, pos.x]),
+                        ]
+                        .into()
+                    }
+                    None => base,
+                }
+            }
         };
 
         let body = if app.goto_open {
@@ -2650,6 +3290,10 @@ fn status_bar(app: &App) -> Element<'_, Message> {
         text(state_text).size(12).color(state_color),
         text(app.status.clone()).size(12).color(TEXT_MUTED).width(Fill),
         text("local vault").size(12).color(TEXT_MUTED),
+        button(text("Shortcuts").size(12))
+            .style(theme::nav_button_style(false))
+            .padding([SPACE_4, SPACE_8])
+            .on_press(Message::ToggleShortcuts),
     ]
     .spacing(SPACE_24)
     .padding([SPACE_4, SPACE_12])
@@ -3294,6 +3938,244 @@ mod tests {
     fn line_col_label_format() {
         assert_eq!(line_col_label(25, 7), "Ln 25, Col 7");
         assert_eq!(line_col_label(1, 1), "Ln 1, Col 1");
+    }
+
+    // -- save flush on blur (consolidated into single mod tests) --
+    #[test]
+    fn should_flush_truth_table() {
+        // Flush only a dirty, open note with no external change pending.
+        assert!(should_flush(true, true, false));
+        assert!(!should_flush(false, true, false)); // clean: no-op
+        assert!(!should_flush(true, false, false)); // nothing open
+        assert!(!should_flush(true, true, true)); // external guard wins
+        assert!(!should_flush(false, false, true));
+    }
+
+    #[test]
+    fn flush_message_only_for_unfocused() {
+        // Unfocused (alt-tab / click-away) is the blur-flush trigger.
+        assert!(matches!(
+            flush_message_for_window(&iced::window::Event::Unfocused),
+            Some(Message::FlushSave)
+        ));
+        // Everything else maps to nothing — including CloseRequested,
+        // which under the default exit_on_close_request=true never
+        // reaches subscriptions anyway (iced_winit bypass; pinned here
+        // so a future exit_on_close_request(false) change must revisit).
+        assert!(flush_message_for_window(&iced::window::Event::Focused).is_none());
+        assert!(flush_message_for_window(&iced::window::Event::CloseRequested).is_none());
+        assert!(flush_message_for_window(&iced::window::Event::Closed).is_none());
+    }
+
+    #[test]
+    fn window_flush_message_adapter() {
+        assert!(matches!(
+            window_flush_message(
+                iced::event::Event::Window(iced::window::Event::Unfocused),
+                iced::event::Status::Ignored,
+                iced::window::Id::unique(),
+            ),
+            Some(Message::FlushSave)
+        ));
+        assert!(window_flush_message(
+            iced::event::Event::Window(iced::window::Event::Focused),
+            iced::event::Status::Ignored,
+            iced::window::Id::unique(),
+        )
+        .is_none());
+    }
+
+    // -- shortcuts help (consolidated into single mod tests) --
+    #[test]
+    fn shortcuts_table_non_empty_unique_sorted() {
+        assert!(!SHORTCUTS.is_empty());
+        let mut seen = HashSet::new();
+        for (key, _) in SHORTCUTS {
+            assert!(seen.insert(*key), "duplicate shortcut key: {key}");
+        }
+        assert!(
+            SHORTCUTS.windows(2).all(|w| w[0].0 < w[1].0),
+            "SHORTCUTS must be sorted by key"
+        );
+    }
+
+    // -- context menu (consolidated into single mod tests) --
+    #[test]
+    fn context_actions_gate_on_selection() {
+        assert_eq!(context_actions_enabled(true), (true, true));
+        assert_eq!(context_actions_enabled(false), (false, false));
+    }
+
+    #[test]
+    fn clamp_position_inside_bounds_unchanged() {
+        let p = clamp_position(Point::new(100.0, 50.0), (800.0, 600.0), (180.0, 120.0));
+        assert_eq!(p, Point::new(100.0, 50.0));
+    }
+
+    #[test]
+    fn clamp_position_pulls_back_from_far_edges() {
+        let p = clamp_position(Point::new(790.0, 590.0), (800.0, 600.0), (180.0, 120.0));
+        assert_eq!(p, Point::new(620.0, 480.0));
+    }
+
+    #[test]
+    fn clamp_position_never_negative() {
+        // Available smaller than the menu: pin to the origin.
+        let p = clamp_position(Point::new(50.0, 50.0), (100.0, 80.0), (180.0, 120.0));
+        assert_eq!(p, Point::new(0.0, 0.0));
+        let p = clamp_position(Point::new(-10.0, -5.0), (800.0, 600.0), (180.0, 120.0));
+        assert_eq!(p, Point::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn days_from_ymd_known_dates() {
+        assert_eq!(days_from_ymd(1970, 1, 1), 0);
+        assert_eq!(days_from_ymd(1969, 12, 31), -1);
+        assert_eq!(days_from_ymd(2000, 2, 29), 11_016); // 2000 is a leap year
+        assert_eq!(days_from_ymd(2024, 2, 29), 19_782); // leap day
+        assert_eq!(days_from_ymd(2026, 12, 1), 20_788);
+        assert_eq!(days_from_ymd(2026, 12, 10), 20_797); // audit date
+        assert_eq!(days_from_ymd(1900, 2, 28), -25_509);
+    }
+
+    #[test]
+    fn days_from_ymd_roundtrips_ymd_from_days() {
+        let dates = [
+            (1970, 1, 1),
+            (1969, 12, 31),
+            (1900, 3, 1),
+            (2000, 2, 29),
+            (2024, 2, 29),
+            (2026, 12, 10),
+        ];
+        for date in dates {
+            assert_eq!(
+                ymd_from_days(days_from_ymd(date.0, date.1, date.2)),
+                date,
+                "date={date:?}"
+            );
+        }
+        for days in [-25_509, -1, 0, 11_016, 20_797] {
+            let (y, m, d) = ymd_from_days(days);
+            assert_eq!(days_from_ymd(y, m, d), days, "days={days}");
+        }
+    }
+
+    #[test]
+    fn weekday_from_days_epoch_and_negatives() {
+        // 0 = Sunday; 1970-01-01 (day 0) was a Thursday.
+        assert_eq!(weekday_from_days(0), 4); // Thu 1970-01-01
+        assert_eq!(weekday_from_days(-1), 3); // Wed 1969-12-31
+        assert_eq!(weekday_from_days(-4), 0); // Sun 1969-12-28
+        assert_eq!(weekday_from_days(-5), 6); // Sat 1969-12-27
+        // 2026-12-01 is a Tuesday; 2026-12-10 is a Thursday.
+        assert_eq!(weekday_from_days(days_from_ymd(2026, 12, 1)), 2);
+        assert_eq!(weekday_from_days(days_from_ymd(2026, 12, 10)), 4);
+    }
+
+    #[test]
+    fn month_grid_december_2026_monday_first() {
+        // 2026-12-01 is a Tuesday, so Monday-first has exactly one
+        // leading blank: day 1 sits at cell index 1.
+        let grid = month_grid(2026, 12);
+        assert_eq!(grid.len(), 42);
+        assert_eq!(grid[0], None);
+        assert_eq!(grid[1], Some(1));
+        assert_eq!(grid[7], Some(7));
+        assert_eq!(grid[31], Some(31));
+        assert_eq!(grid[32], None);
+        assert_eq!(grid.iter().filter(|c| c.is_some()).count(), 31);
+    }
+
+    #[test]
+    fn month_grid_february_leap_vs_century() {
+        // 2024 is a leap year (29 days); 2100 is not (28 days).
+        let feb2024 = month_grid(2024, 2);
+        assert_eq!(feb2024.len(), 42);
+        assert_eq!(feb2024.iter().filter(|c| c.is_some()).count(), 29);
+        assert!(feb2024.contains(&Some(29)));
+        // 2024-02-01 was a Thursday: Monday-first offset 3.
+        assert_eq!(feb2024[3], Some(1));
+
+        let feb2100 = month_grid(2100, 2);
+        assert_eq!(feb2100.len(), 42);
+        assert_eq!(feb2100.iter().filter(|c| c.is_some()).count(), 28);
+        assert!(!feb2100.contains(&Some(29)));
+        // 2100-02-01 is a Monday: Monday-first offset 0.
+        assert_eq!(feb2100[0], Some(1));
+    }
+
+    #[test]
+    fn month_grid_always_42_cells() {
+        for (year, month) in [
+            (2026, 1),
+            (2026, 12),
+            (2024, 2),
+            (2100, 2),
+            (1970, 1),
+            (1999, 6),
+            (2000, 2),
+        ] {
+            assert_eq!(month_grid(year, month).len(), 42, "{year}-{month}");
+        }
+        // Out-of-range month: still 42 cells, all blank.
+        let invalid = month_grid(2026, 13);
+        assert_eq!(invalid.len(), 42);
+        assert!(invalid.iter().all(|c| c.is_none()));
+    }
+
+    #[test]
+    fn next_prev_month_rollovers() {
+        assert_eq!(next_month(2026, 12), (2027, 1));
+        assert_eq!(prev_month(2026, 1), (2025, 12));
+        assert_eq!(next_month(2026, 6), (2026, 7));
+        assert_eq!(prev_month(2026, 6), (2026, 5));
+        assert_eq!(next_month(2026, 1), (2026, 2));
+        assert_eq!(prev_month(2026, 12), (2026, 11));
+        for (y, m) in [(2026, 12), (2026, 1), (2024, 2)] {
+            assert_eq!(prev_month(next_month(y, m).0, next_month(y, m).1), (y, m));
+            assert_eq!(next_month(prev_month(y, m).0, next_month(y, m).1), (y, m));
+        }
+    }
+
+    #[test]
+    fn daily_date_of_valid_root_and_nested() {
+        assert_eq!(daily_date_of("2026-12-10.md"), Some((2026, 12, 10)));
+        assert_eq!(daily_date_of("2024-02-29.md"), Some((2024, 2, 29)));
+        // Decision: basename anywhere in the vault counts.
+        assert_eq!(
+            daily_date_of("journal/2026-12-10.md"),
+            Some((2026, 12, 10))
+        );
+        assert_eq!(
+            daily_date_of("daily/2024/2000-02-29.md"),
+            Some((2000, 2, 29))
+        );
+    }
+
+    #[test]
+    fn daily_date_of_rejects_invalid() {
+        for id in [
+            "2026-13-40.md",     // month and day out of range
+            "2026-02-30.md",     // impossible day (round-trip check)
+            "2100-02-29.md",     // 2100 is not a leap year
+            "2023-02-29.md",     // not a leap year
+            "2026-00-10.md",     // month 0
+            "2026-12-00.md",     // day 0
+            "2026-1-1.md",       // not 4-2-2 digits
+            "2026-12-1.md",      // short day
+            "026-12-10.md",      // short year
+            "12026-12-10.md",    // long year
+            "Meeting Notes.md",  // ordinary note name
+            "2026-12-10.txt",    // wrong extension
+            "2026-12-10.MD",     // extension is case-sensitive
+            "2026-12-10.md.bak", // trailing suffix
+            "2026/12/10.md",     // slashes: basename is not a date
+            "journal/notes.md",  // nested non-daily
+            "",
+        ] {
+            assert_eq!(daily_date_of(id), None, "id={id}");
+        }
     }
 }
 
