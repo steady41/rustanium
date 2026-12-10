@@ -218,6 +218,14 @@ pub struct App {
     pub watcher: Option<Box<dyn std::any::Any + Send>>,
     pub files: Vec<String>,
     pub index: Index,
+    // Sidebar TAGS section: (tag, note count) rows in `index.all_tags()`
+    // order (sorted by lowercased tag), rebuilt in `reindex` from the
+    // freshly built index (same funnel as the index itself; this copy
+    // has no vault-switch/reset path — the vault is resolved once in
+    // `new()` — so reindex is the only site that must maintain it).
+    // `tags_expanded` is the Show all / Show fewer toggle for the section.
+    pub all_tags_list: Vec<(String, usize)>,
+    pub tags_expanded: bool,
     /// Cached vault-wide stats, recomputed once per successful
     /// `reindex` (never per frame: `Index::stats()` builds the
     /// resolved link adjacency, O(total links × resolve) — see
@@ -318,6 +326,7 @@ pub enum Message {
     OpenPreviewLink(String),
     ToggleFolder(String),
     OpenTag(String),
+    ToggleTagsExpanded,
     JumpToHeading(usize),
     CreateNote,
     OpenToday,
@@ -425,6 +434,8 @@ pub fn new() -> App {
         files: Vec::new(),
         index: Index::default(),
         vault_stats: None,
+        all_tags_list: Vec::new(),
+        tags_expanded: false,
         cal_year,
         cal_month,
         daily_dates: HashSet::new(),
@@ -820,6 +831,17 @@ fn reindex(app: &mut App) {
             // never in view()/per frame (`stats()` re-resolves every
             // link; see the `vault_stats` field doc).
             app.vault_stats = Some(app.index.stats());
+            // Sidebar TAGS rows derive from the index just built above
+            // (reindex is the single scan funnel for index-derived
+            // state). O(tags) mapping to counts; order is all_tags'
+            // own (sorted by lowercased tag). On scan error the old
+            // list is kept, mirroring app.files/app.index retention.
+            app.all_tags_list = app
+                .index
+                .all_tags()
+                .into_iter()
+                .map(|(tag, notes)| (tag, notes.len()))
+                .collect();
             app.graph_dirty = true;
         }
         Err(e) => {
@@ -879,6 +901,23 @@ fn stats_stem(id: &str) -> String {
         .to_string()
 }
 
+/// First `cap` ids from `recents`, de-duplicated preserving order.
+/// (RecentNotes already dedupes; this keeps the dashboard helper pure
+/// and robust for any caller-supplied list.)
+fn recent_labels(recents: &[String], cap: usize) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for id in recents {
+        if out.len() >= cap {
+            break;
+        }
+        if seen.insert(id.clone()) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
 /// `"+N more"` label when `total` exceeds the `shown` rows rendered,
 /// else `None`.
 fn orphan_more_label(total: usize, shown: usize) -> Option<String> {
@@ -887,6 +926,36 @@ fn orphan_more_label(total: usize, shown: usize) -> Option<String> {
     } else {
         None
     }
+}
+
+// Sidebar tag browser: collapsed shows the first 12 rows (alphabetical —
+// all_tags order, not by count) with a "Show all ({total})" toggle;
+// expanded renders up to 200 rows and a muted "+{hidden} more" line
+// beyond that (200 DOM rows is the practical cap for this sidebar).
+const TAG_COLLAPSED_LIMIT: usize = 12;
+const TAG_EXPANDED_LIMIT: usize = 200;
+
+/// "{tag} ({count})" — byte-identical to the right-inspector Tags row
+/// label. Count 0 cannot occur for rows built from `all_tags()` (a tag
+/// enters the map only together with at least one note id); the helper
+/// does not special-case it.
+fn format_tag_row(tag: &str, count: usize) -> String {
+    format!("{tag} ({count})")
+}
+
+fn tag_row_limit(expanded: bool) -> usize {
+    if expanded {
+        TAG_EXPANDED_LIMIT
+    } else {
+        TAG_COLLAPSED_LIMIT
+    }
+}
+
+/// Visible slice + hidden count for the sidebar section. Order is the
+/// caller's (all_tags sorted order preserved, never re-sorted here).
+fn take_tag_rows(tags: &[(String, usize)], expanded: bool) -> (&[(String, usize)], usize) {
+    let limit = tag_row_limit(expanded).min(tags.len());
+    (&tags[..limit], tags.len() - limit)
 }
 
 fn renamed_id(old: &str) -> String {
@@ -2051,6 +2120,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 });
             }
         }
+        Message::ToggleTagsExpanded => {
+            app.tags_expanded = !app.tags_expanded;
+        }
         Message::CreateNote => {
             if let Some(vault) = app.vault.clone() {
                 let want = "Untitled.md".to_string();
@@ -2897,6 +2969,46 @@ fn calendar_view(app: &App) -> Element<'_, Message> {
     cal.into()
 }
 
+/// Sidebar TAGS section: every tag (alphabetical, per `all_tags`) with
+/// its note count. Rows mirror the right-inspector Tags construction
+/// exactly — `ghost_button("{tag} ({count})", OpenTag(tag))` at Fill
+/// width, with the same bare-tag payload (no `#`) so clicks land in the
+/// existing exact-ID `tag_filter` dropdown flow. Long tag names may
+/// overflow the 240px sidebar (iced text in a button does not ellipsize
+/// here; same accepted behaviour as the inspector rows). The caller
+/// hides this section entirely when the vault has no tags.
+fn tags_sidebar_view(app: &App) -> Element<'_, Message> {
+    let (visible, hidden) = take_tag_rows(&app.all_tags_list, app.tags_expanded);
+    let total = app.all_tags_list.len();
+    let mut col = column![section_header("Tags")]
+        .spacing(SPACE_4)
+        .padding([0.0, SPACE_12]);
+    for (tag, count) in visible {
+        col = col.push(
+            ghost_button(
+                format_tag_row(tag, *count),
+                false,
+                Some(Message::OpenTag(tag.clone())),
+            )
+            .width(Fill),
+        );
+    }
+    if app.tags_expanded && hidden > 0 {
+        col = col.push(text(format!("+{hidden} more")).size(12).color(TEXT_MUTED));
+    }
+    if total > TAG_COLLAPSED_LIMIT {
+        let label = if app.tags_expanded {
+            "Show fewer".to_string()
+        } else {
+            format!("Show all ({total})")
+        };
+        col = col.push(
+            ghost_button(label, false, Some(Message::ToggleTagsExpanded)).width(Fill),
+        );
+    }
+    col.into()
+}
+
 fn left_sidebar(app: &App) -> Element<'_, Message> {
     let mut files_col = column![].spacing(SPACE_4).padding([SPACE_8, SPACE_12]);
     for row in tree_rows(app) {
@@ -2970,8 +3082,15 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
         )
         .push(scrollable(files_col).height(Fill))
         // Calendar mini-view below the file tree, above Rename/Delete.
-        .push(calendar_view(app))
-        .push(
+        .push(calendar_view(app));
+    // Tag browser below the calendar, above Rename/Delete. Hidden
+    // entirely when the vault has no tags (unlike the inspector Tags
+    // section, which shows a "No tags yet" placeholder): an empty vault
+    // sidebar should not spend fixed height on a dead section.
+    if !app.all_tags_list.is_empty() {
+        parts = parts.push(tags_sidebar_view(app));
+    }
+    parts = parts.push(
             row![
                 ghost_button(
                     "Rename",
@@ -2992,6 +3111,107 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
         .width(LEFT_WIDTH)
         .height(Fill)
         .style(|_| theme::panel(SURFACE_SIDEBAR))
+        .into()
+}
+
+/// Dashboard row button: note stem on the left, optional muted trailing
+/// text (parent path for recents, `(count)` for most-linked) on the right.
+fn home_note_button<'a>(id: &str, trailing: &str) -> iced::widget::Button<'a, Message> {
+    let label = row![text(stats_stem(id)).size(13).color(TEXT_PRIMARY).width(Fill)];
+    let label = if trailing.is_empty() {
+        label
+    } else {
+        label.push(text(trailing.to_string()).size(12).color(TEXT_MUTED))
+    };
+    button(label)
+        .width(Fill)
+        .style(theme::nav_button_style(false))
+        .padding([SPACE_4, SPACE_8])
+        .on_press(Message::OpenFile(id.to_string()))
+}
+
+/// Home dashboard shown in the center pane when no note is open
+/// (`app.current_id.is_none()` — e.g. right after deleting the open
+/// note; startup auto-opens the first note when the vault has one).
+/// Pure view over existing state: no new App fields. Editor/preview/
+/// graph bodies are untouched while a note is open.
+fn home_dashboard(app: &App) -> Element<'_, Message> {
+    let vault_name = app
+        .vault_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "vault".to_string());
+
+    let mut col = column![
+        text("Home").size(22).color(TEXT_PRIMARY),
+        text(vault_name).size(13).color(TEXT_MUTED),
+    ]
+    .spacing(SPACE_4);
+
+    // Recents (in-memory RecentNotes, most-recent first). Deleted notes
+    // drop out because rows are filtered to the current scan (`files`).
+    let mut recents_col = column![text("Recent").size(12).color(TEXT_MUTED)].spacing(SPACE_8);
+    let recents: Vec<String> = recent_labels(&app.recent.list(), 5)
+        .into_iter()
+        .filter(|id| app.files.contains(id))
+        .collect();
+    if recents.is_empty() {
+        recents_col = recents_col.push(text("No recent notes yet").size(13).color(TEXT_MUTED));
+    } else {
+        for id in &recents {
+            let parent = match id.rfind('/') {
+                Some(i) => &id[..i],
+                None => "",
+            };
+            recents_col = recents_col.push(home_note_button(id, parent));
+        }
+    }
+    col = col.push(recents_col);
+
+    // Most linked + orphans from the reindex-cached stats (hidden when
+    // no stats are available yet).
+    if let Some(s) = &app.vault_stats {
+        let mut linked_col = column![text("Most linked").size(12).color(TEXT_MUTED)].spacing(SPACE_8);
+        if s.most_linked.is_empty() {
+            linked_col = linked_col.push(text("No links yet").size(13).color(TEXT_MUTED));
+        } else {
+            for (id, count) in s.most_linked.iter().take(5) {
+                linked_col = linked_col.push(home_note_button(id, &format!("({count})")));
+            }
+        }
+        col = col.push(linked_col);
+
+        let mut orphans_col =
+            column![text(format!("Orphans: {}", s.orphan_notes.len())).size(13).color(TEXT_PRIMARY)]
+                .spacing(SPACE_8);
+        let shown = s.orphan_notes.len().min(3);
+        for id in s.orphan_notes.iter().take(3) {
+            orphans_col = orphans_col.push(home_note_button(id, ""));
+        }
+        if let Some(more) = orphan_more_label(s.orphan_notes.len(), shown) {
+            orphans_col = orphans_col.push(text(more).size(13).color(TEXT_MUTED));
+        }
+        col = col.push(orphans_col);
+    }
+
+    // Quick actions. "Today" dispatches Message::OpenToday from the
+    // daily-note patch — that patch must be applied BEFORE this one
+    // (this copy intentionally does not define the variant/handler).
+    // Text button only; a calendar icon is design-wiring's separate job.
+    col = col.push(
+        row![
+            ghost_button("Today", false, Some(Message::OpenToday)),
+            ghost_button("New note", false, Some(Message::CreateNote)),
+        ]
+        .spacing(SPACE_4),
+    );
+    col = col.push(text("Press Ctrl+O to search").size(13).color(TEXT_MUTED));
+
+    container(scrollable(col.spacing(SPACE_24)).height(Fill))
+        .padding(SPACE_24)
+        .width(Fill)
+        .height(Fill)
+        .style(|_| theme::panel(SURFACE_CANVAS))
         .into()
 }
 
@@ -3017,7 +3237,12 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                 .align_y(Alignment::Center),
         );
 
-        let body: Element<'_, Message> = match app.center {
+        // No note open (deleted current note, or an empty vault):
+        // show the Home dashboard instead of an empty editor/preview.
+        let body: Element<'_, Message> = if app.current_id.is_none() {
+            home_dashboard(app)
+        } else {
+            match app.center {
             CenterMode::Graph => match (&app.graph_data, &app.graph_layout) {
                 (Some(data), Some(layout)) => graph_adapter::graph_canvas(
                     data,
@@ -3102,6 +3327,7 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                     }
                     None => base,
                 }
+            }
             }
         };
 
@@ -4362,35 +4588,6 @@ mod tests {
         assert_eq!(orphan_more_label(2, 3), None);
         assert_eq!(orphan_more_label(1, 0), Some("+1 more".to_string()));
     }
-}
-
-#[cfg(test)]
-mod focus_tests {
-    use super::*;
-
-    #[test]
-    fn arrows_active_truth_table() {
-        // Only (focused, non-empty query) navigates; every other
-        // combination is inert (existing quick-switcher policy).
-        assert!(arrows_active(true, true));
-        assert!(!arrows_active(true, false));
-        assert!(!arrows_active(false, true));
-        assert!(!arrows_active(false, false));
-    }
-
-    #[test]
-    fn reconcile_focus_query_result_wins() {
-        let mut flag = false;
-        reconcile_focus(&mut flag, true);
-        assert!(flag);
-        // Idempotent: a duplicate/late answer changes nothing.
-        reconcile_focus(&mut flag, true);
-        assert!(flag);
-        reconcile_focus(&mut flag, false);
-        assert!(!flag);
-        reconcile_focus(&mut flag, false);
-        assert!(!flag);
-    }
 
     #[test]
     fn selection_stats_counts_chars_and_words() {
@@ -4421,4 +4618,137 @@ mod focus_tests {
             Some("Sel 3 chars · 0 words")
         );
     }
+
+    #[test]
+    fn recent_labels_dedupes_preserving_order_and_cap() {
+        let recents = vec![
+            "b.md".to_string(),
+            "a.md".to_string(),
+            "b.md".to_string(),
+            "c.md".to_string(),
+            "a.md".to_string(),
+        ];
+        assert_eq!(recent_labels(&recents, 2), ["b.md", "a.md"]);
+        assert_eq!(recent_labels(&recents, 10), ["b.md", "a.md", "c.md"]);
+        assert_eq!(recent_labels(&recents, 5), ["b.md", "a.md", "c.md"]);
+    }
+
+    #[test]
+    fn recent_labels_empty_and_zero_cap() {
+        assert!(recent_labels(&[], 5).is_empty());
+        assert!(recent_labels(&["a.md".to_string()], 0).is_empty());
+    }
+
+    // -- sidebar tag browser ---------------------------------------------------
+    //
+    // Pure row logic only. The OpenTag click flow (exact-ID dropdown) is
+    // the pre-existing inspector behaviour, exercised by manual QA.
+
+    fn tags(n: usize) -> Vec<(String, usize)> {
+        (0..n).map(|i| (format!("tag{i:03}"), i + 1)).collect()
+    }
+
+    #[test]
+    fn format_tag_row_matches_inspector_label() {
+        assert_eq!(format_tag_row("rustanium", 6), "rustanium (6)");
+        assert_eq!(format_tag_row("orphan", 1), "orphan (1)");
+        assert_eq!(format_tag_row("a/b-tag", 42), "a/b-tag (42)");
+        // Count 0 never comes from all_tags (see helper docs); the
+        // formatter itself is total and renders it plainly.
+        assert_eq!(format_tag_row("zero", 0), "zero (0)");
+    }
+
+    #[test]
+    fn tag_row_limit_collapsed_and_expanded() {
+        assert_eq!(TAG_COLLAPSED_LIMIT, 12);
+        assert_eq!(TAG_EXPANDED_LIMIT, 200);
+        assert_eq!(tag_row_limit(false), 12);
+        assert_eq!(tag_row_limit(true), 200);
+    }
+
+    #[test]
+    fn take_tag_rows_under_both_caps() {
+        let few = tags(5);
+        let (visible, hidden) = take_tag_rows(&few, false);
+        assert_eq!(visible.len(), 5);
+        assert_eq!(hidden, 0);
+        assert_eq!(visible, few.as_slice());
+        let (visible, hidden) = take_tag_rows(&few, true);
+        assert_eq!(visible.len(), 5);
+        assert_eq!(hidden, 0);
+        // Empty vault: no rows, nothing hidden (section stays hidden).
+        let none: Vec<(String, usize)> = Vec::new();
+        let (visible, hidden) = take_tag_rows(&none, false);
+        assert!(visible.is_empty());
+        assert_eq!(hidden, 0);
+    }
+
+    #[test]
+    fn take_tag_rows_over_collapsed_cap() {
+        let many = tags(30);
+        let (visible, hidden) = take_tag_rows(&many, false);
+        assert_eq!(visible.len(), TAG_COLLAPSED_LIMIT);
+        assert_eq!(hidden, 18);
+        // Order preserved (all_tags alphabetical order, never re-sorted).
+        assert_eq!(visible[0].0, "tag000");
+        assert_eq!(visible[11].0, "tag011");
+        // Expanded shows all 30 (under the 200 render cap).
+        let (visible, hidden) = take_tag_rows(&many, true);
+        assert_eq!(visible.len(), 30);
+        assert_eq!(hidden, 0);
+    }
+
+    #[test]
+    fn take_tag_rows_over_expanded_cap() {
+        let lots = tags(250);
+        let (visible, hidden) = take_tag_rows(&lots, true);
+        assert_eq!(visible.len(), TAG_EXPANDED_LIMIT);
+        assert_eq!(hidden, 50); // rendered as the muted "+50 more" line
+        assert_eq!(visible[199].0, "tag199");
+        let (visible, hidden) = take_tag_rows(&lots, false);
+        assert_eq!(visible.len(), TAG_COLLAPSED_LIMIT);
+        assert_eq!(hidden, 238);
+    }
+
+    #[test]
+    fn take_tag_rows_exact_cap_boundaries() {
+        let at_collapsed = tags(12);
+        let (visible, hidden) = take_tag_rows(&at_collapsed, false);
+        assert_eq!(visible.len(), 12);
+        assert_eq!(hidden, 0); // no "Show all" button at exactly 12
+        let at_expanded = tags(200);
+        let (visible, hidden) = take_tag_rows(&at_expanded, true);
+        assert_eq!(visible.len(), 200);
+        assert_eq!(hidden, 0); // no "+N more" line at exactly 200
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+
+    #[test]
+    fn arrows_active_truth_table() {
+        // Only (focused, non-empty query) navigates; every other
+        // combination is inert (existing quick-switcher policy).
+        assert!(arrows_active(true, true));
+        assert!(!arrows_active(true, false));
+        assert!(!arrows_active(false, true));
+        assert!(!arrows_active(false, false));
+    }
+
+    #[test]
+    fn reconcile_focus_query_result_wins() {
+        let mut flag = false;
+        reconcile_focus(&mut flag, true);
+        assert!(flag);
+        // Idempotent: a duplicate/late answer changes nothing.
+        reconcile_focus(&mut flag, true);
+        assert!(flag);
+        reconcile_focus(&mut flag, false);
+        assert!(!flag);
+        reconcile_focus(&mut flag, false);
+        assert!(!flag);
+    }
+
 }
