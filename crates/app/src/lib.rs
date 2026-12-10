@@ -26,7 +26,7 @@ use iced::keyboard::{
 };
 use iced::widget::{button, column, container, mouse_area, pane_grid, row, scrollable, stack, text, text_editor, text_input};
 use iced::{Alignment, Color, Element, Fill, Point, Size, Subscription, Task, Theme};
-use markdown_index::{parse_note, HeadingInfo, Index, NoteId, ParsedNote};
+use markdown_index::{parse_note, HeadingInfo, Index, NoteId, ParsedNote, VaultStats};
 use switcher::{rank, Candidate, PaletteState, RecentNotes};
 use vault_core::{Vault, VaultEvent};
 
@@ -218,6 +218,12 @@ pub struct App {
     pub watcher: Option<Box<dyn std::any::Any + Send>>,
     pub files: Vec<String>,
     pub index: Index,
+    /// Cached vault-wide stats, recomputed once per successful
+    /// `reindex` (never per frame: `Index::stats()` builds the
+    /// resolved link adjacency, O(total links × resolve) — see
+    /// vault-stats patch cost notes). `None` until the first
+    /// successful reindex (e.g. no vault open / scan failed).
+    pub vault_stats: Option<VaultStats>,
     // Calendar mini-view: month currently shown (initialised from the
     // UTC today via `today_ymd`) and dates that have a daily note.
     // `daily_dates` is rebuilt in `reindex` from the scan ids via
@@ -418,6 +424,7 @@ pub fn new() -> App {
         watcher,
         files: Vec::new(),
         index: Index::default(),
+        vault_stats: None,
         cal_year,
         cal_month,
         daily_dates: HashSet::new(),
@@ -809,6 +816,10 @@ fn reindex(app: &mut App) {
             }
             // Prune entries for notes no longer scanned.
             app.parsed_cache.retain(|id, _| seen.contains(id.as_str()));
+            // Stats once per reindex, right after the index rebuild —
+            // never in view()/per frame (`stats()` re-resolves every
+            // link; see the `vault_stats` field doc).
+            app.vault_stats = Some(app.index.stats());
             app.graph_dirty = true;
         }
         Err(e) => {
@@ -848,6 +859,34 @@ fn ancestor_paths(id: &str) -> Vec<String> {
         out.push(prefix.clone());
     }
     out
+}
+
+/// One-line stats summary for the inspector's Stats section.
+fn stats_headline(s: &VaultStats) -> String {
+    format!(
+        "Notes {} · Links {} · Unresolved {} · Tags {}",
+        s.notes, s.total_links, s.unresolved_links, s.distinct_tags
+    )
+}
+
+/// Display label for a note id in stats lists: file name without
+/// directories and without a trailing `.md`.
+fn stats_stem(id: &str) -> String {
+    let label = file_label(id);
+    label
+        .strip_suffix(".md")
+        .unwrap_or(&label)
+        .to_string()
+}
+
+/// `"+N more"` label when `total` exceeds the `shown` rows rendered,
+/// else `None`.
+fn orphan_more_label(total: usize, shown: usize) -> Option<String> {
+    if total > shown {
+        Some(format!("+{} more", total - shown))
+    } else {
+        None
+    }
 }
 
 fn renamed_id(old: &str) -> String {
@@ -3116,6 +3155,16 @@ fn note_button<'a>(id: &str, selected: bool) -> iced::widget::Button<'a, Message
         .on_press(Message::OpenFile(id.to_string()))
 }
 
+/// Like `note_button`, but with a caller-provided label (stats lists
+/// show the note stem plus a count). Click opens the note.
+fn stats_note_button<'a>(id: &str, label: String) -> iced::widget::Button<'a, Message> {
+    button(text(label).size(13).width(Fill))
+        .width(Fill)
+        .style(theme::nav_button_style(false))
+        .padding([SPACE_4, SPACE_8])
+        .on_press(Message::OpenFile(id.to_string()))
+}
+
 fn right_inspector(app: &App) -> Element<'_, Message> {
     let current = app.current_id.clone();
 
@@ -3194,12 +3243,71 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
         }
     }
 
+    // Vault stats (cached at reindex time; see `vault_stats` field).
+    let mut stats_col = column![section_header("Stats")].spacing(SPACE_8);
+    match &app.vault_stats {
+        None => {
+            stats_col =
+                stats_col.push(text("No statistics yet").size(13).color(TEXT_MUTED));
+        }
+        Some(s) if s.notes == 0 => {
+            stats_col =
+                stats_col.push(text("No statistics yet").size(13).color(TEXT_MUTED));
+        }
+        Some(s) => {
+            stats_col =
+                stats_col.push(text(stats_headline(s)).size(13).color(TEXT_MUTED));
+            stats_col =
+                stats_col.push(text("Most linked").size(12).color(TEXT_MUTED));
+            if s.most_linked.is_empty() {
+                stats_col =
+                    stats_col.push(text("No links yet").size(13).color(TEXT_MUTED));
+            } else {
+                for (id, count) in s.most_linked.iter().take(5) {
+                    stats_col = stats_col.push(stats_note_button(
+                        id,
+                        format!("{} ({count})", stats_stem(id)),
+                    ));
+                }
+            }
+            stats_col = stats_col.push(text("Top tags").size(12).color(TEXT_MUTED));
+            if s.most_tagged.is_empty() {
+                stats_col =
+                    stats_col.push(text("No tags yet").size(13).color(TEXT_MUTED));
+            } else {
+                for (tag, count) in s.most_tagged.iter().take(5) {
+                    stats_col = stats_col.push(
+                        ghost_button(
+                            format!("{tag} ({count})"),
+                            false,
+                            Some(Message::OpenTag(tag.clone())),
+                        )
+                        .width(Fill),
+                    );
+                }
+            }
+            stats_col = stats_col.push(
+                text(format!("Orphans: {}", s.orphan_notes.len()))
+                    .size(13)
+                    .color(TEXT_PRIMARY),
+            );
+            let shown = s.orphan_notes.len().min(3);
+            for id in s.orphan_notes.iter().take(3) {
+                stats_col = stats_col.push(stats_note_button(id, stats_stem(id)));
+            }
+            if let Some(more) = orphan_more_label(s.orphan_notes.len(), shown) {
+                stats_col = stats_col.push(text(more).size(13).color(TEXT_MUTED));
+            }
+        }
+    }
+
     let body = scrollable(
         column![
             Element::from(back_col),
             Element::from(out_col),
             Element::from(tags_col),
             Element::from(outline_col),
+            Element::from(stats_col),
         ]
         .spacing(SPACE_24)
         .padding(SPACE_16),
@@ -4213,6 +4321,46 @@ mod tests {
         ] {
             assert_eq!(daily_date_of(id), None, "id={id}");
         }
+    }
+
+    fn sample_stats() -> VaultStats {
+        VaultStats {
+            notes: 27,
+            total_links: 58,
+            unresolved_links: 4,
+            distinct_tags: 16,
+            ..VaultStats::default()
+        }
+    }
+
+    #[test]
+    fn stats_headline_format() {
+        assert_eq!(
+            stats_headline(&sample_stats()),
+            "Notes 27 · Links 58 · Unresolved 4 · Tags 16"
+        );
+        assert_eq!(
+            stats_headline(&VaultStats::default()),
+            "Notes 0 · Links 0 · Unresolved 0 · Tags 0"
+        );
+    }
+
+    #[test]
+    fn stats_stem_strips_dirs_and_md() {
+        assert_eq!(stats_stem("a/b/Home.md"), "Home");
+        assert_eq!(stats_stem("Welcome.md"), "Welcome");
+        assert_eq!(stats_stem("noext"), "noext");
+        assert_eq!(stats_stem("folder/Orphan.md"), "Orphan");
+    }
+
+    #[test]
+    fn orphan_more_label_cases() {
+        assert_eq!(orphan_more_label(5, 3), Some("+2 more".to_string()));
+        assert_eq!(orphan_more_label(4, 3), Some("+1 more".to_string()));
+        assert_eq!(orphan_more_label(3, 3), None);
+        assert_eq!(orphan_more_label(0, 0), None);
+        assert_eq!(orphan_more_label(2, 3), None);
+        assert_eq!(orphan_more_label(1, 0), Some("+1 more".to_string()));
     }
 }
 
