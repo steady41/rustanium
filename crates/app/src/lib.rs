@@ -4131,7 +4131,7 @@ mod tests {
         assert_eq!(prev_month(2026, 12), (2026, 11));
         for (y, m) in [(2026, 12), (2026, 1), (2024, 2)] {
             assert_eq!(prev_month(next_month(y, m).0, next_month(y, m).1), (y, m));
-            assert_eq!(next_month(prev_month(y, m).0, next_month(y, m).1), (y, m));
+            assert_eq!(next_month(prev_month(y, m).0, prev_month(y, m).1), (y, m));
         }
     }
 
