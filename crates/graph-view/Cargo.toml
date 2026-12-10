@@ -13,7 +13,23 @@ path = "src/lib.rs"
 name = "demo-graph"
 path = "src/main.rs"
 
+[features]
+default = []
+# Raster PNG export (render_png*) via resvg/usvg/tiny-skia. OFF by
+# default: pulls a rasterizer + PNG encoder into the build. The app
+# enables it when it wires the "export graph PNG" command.
+# fontdb (system font loading for PNG text labels) is gated by the
+# same feature — usvg 0.51's FontdbResolver wraps a fontdb::Database.
+png-export = ["dep:resvg", "dep:fontdb"]
+
 [dependencies]
 # Workspace iced provides the "canvas" feature (gates `widget::canvas`)
 # and "smol" (the `iced::time::every` executor backend, no tokio).
 iced.workspace = true
+# resvg re-exports usvg + tiny_skia (Pixmap/Transform/encode_png), so
+# no separate tiny-skia dep is needed. Default features stay ON
+# (incl. tiny-skia png-format for Pixmap::encode_png).
+resvg = { version = "0.51", optional = true }
+# Version pinned to usvg 0.51's fontdb (0.24) so the FontdbResolver
+# Arc<Database> type matches exactly.
+fontdb = { version = "0.24", optional = true }

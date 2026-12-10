@@ -31,6 +31,8 @@
 //! force field (long-range repulsion is part of the look) and break the
 //! simple determinism story. Add one only if profiles demand it.
 
+use std::collections::BTreeSet;
+
 /// Spring stiffness: force per unit of stretch beyond/past the rest length.
 pub const SPRING_K: f32 = 0.03;
 /// Preferred edge length in layout units.
@@ -100,6 +102,84 @@ impl GraphData {
         }
         degrees
     }
+}
+
+/// Index of the node with `id` in `data`, if present (first match if
+/// ids repeat — ids are expected unique).
+pub fn node_index_by_id(data: &GraphData, id: &str) -> Option<usize> {
+    data.nodes.iter().position(|n| n.id == id)
+}
+
+/// Depth-1 local subgraph around `center`: the center node plus its
+/// direct neighbors. Equivalent to `local_graph_depth(data, center, 1)`.
+pub fn local_graph(data: &GraphData, center: usize) -> Option<GraphData> {
+    local_graph_depth(data, center, 1)
+}
+
+/// Subgraph induced by the nodes within BFS distance `depth` of
+/// `center` (`depth == 0` is the center alone, with no edges).
+///
+/// Representation: nodes are **reindexed** `0..k` with the center first
+/// (new index 0), followed by the remaining included nodes in ascending
+/// original-index order. Original indices are otherwise lost — recover
+/// them via each node's preserved [`GraphNode::id`] (see
+/// [`node_index_by_id`]). Edges are only those with both ends included,
+/// remapped to the new indices, de-duplicated (including reversed
+/// duplicates) and sorted; self-loops are dropped. Out-of-range edge
+/// indices in the input are ignored, as in [`GraphData::degrees`].
+/// Returns `None` if `center` is out of range. Deterministic: BFS
+/// layers are collected in `BTreeSet`s and edge output is sorted.
+pub fn local_graph_depth(data: &GraphData, center: usize, depth: usize) -> Option<GraphData> {
+    let n = data.nodes.len();
+    if center >= n {
+        return None;
+    }
+    // Undirected adjacency (deduped; self-loops excluded).
+    let mut adjacency: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    for &(a, b) in &data.edges {
+        if a != b && a < n && b < n {
+            adjacency[a].insert(b);
+            adjacency[b].insert(a);
+        }
+    }
+    // BFS layers from the center.
+    let mut included: BTreeSet<usize> = BTreeSet::from([center]);
+    let mut frontier: BTreeSet<usize> = BTreeSet::from([center]);
+    for _ in 0..depth {
+        let mut next: BTreeSet<usize> = BTreeSet::new();
+        for &u in &frontier {
+            for &v in &adjacency[u] {
+                if included.insert(v) {
+                    next.insert(v);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    // Center first (new index 0), then the rest by original index.
+    let mut order: Vec<usize> = Vec::with_capacity(included.len());
+    order.push(center);
+    order.extend(included.iter().copied().filter(|&i| i != center));
+    let mut remap: Vec<Option<usize>> = vec![None; n];
+    for (new_idx, &old_idx) in order.iter().enumerate() {
+        remap[old_idx] = Some(new_idx);
+    }
+    let nodes: Vec<GraphNode> = order.iter().map(|&i| data.nodes[i].clone()).collect();
+    let mut edge_set: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for &(a, b) in &data.edges {
+        if a == b {
+            continue;
+        }
+        if let (Some(&na), Some(&nb)) = (remap.get(a), remap.get(b)) {
+            if let (Some(na), Some(nb)) = (na, nb) {
+                edge_set.insert((na.min(nb), na.max(nb)));
+            }
+        }
+    }
+    Some(GraphData::new(nodes, edge_set.into_iter().collect()))
 }
 
 /// Positions and velocities evolved by [`ForceLayout::tick`].
@@ -257,11 +337,17 @@ fn seed_position(i: usize, n: usize) -> (f32, f32) {
 }
 
 pub mod widget;
+pub mod export;
 
 pub use widget::{
     node_radius, should_open, CanvasState, GraphCanvas, GraphEvent, Viewport,
-    CLICK_THRESHOLD_PX, LABEL_DEGREE, LABEL_ZOOM,
+    CLICK_THRESHOLD_PX, EDGE_STROKE_RGBA, LABEL_DEGREE, LABEL_TEXT_RGB, LABEL_ZOOM,
+    NODE_FILL_ACTIVE_RGB, NODE_FILL_RGB,
 };
+
+pub use export::{render_svg, render_svg_fitted, LabelMode, SvgExportOptions};
+#[cfg(feature = "png-export")]
+pub use export::{render_png, render_png_fitted, ExportError};
 
 #[cfg(test)]
 mod tests {
@@ -407,5 +493,76 @@ mod tests {
         assert_eq!(l.positions().len(), 2);
         // Self-loop and out-of-range edges contribute no degree either.
         assert_eq!(d.degrees(), vec![0, 0]);
+    }
+
+    fn ids_of(g: &GraphData) -> Vec<&str> {
+        g.nodes.iter().map(|n| n.id.as_str()).collect()
+    }
+
+    #[test]
+    fn local_graph_isolated_center_single_node() {
+        let d = data(3, &[]);
+        let g = local_graph(&d, 1).expect("in-range center");
+        assert_eq!(ids_of(&g), ["n1"]);
+        assert!(g.edges.is_empty());
+        assert_eq!(g.degrees(), vec![0]);
+    }
+
+    #[test]
+    fn local_graph_depth1_excludes_leaf_leaf_depth2_includes() {
+        // hub 0 - leaves 1,2 - chain 2-3; leaf-leaf edge 1-2 present.
+        let d = data(4, &[(0, 1), (0, 2), (1, 2), (2, 3)]);
+        let g1 = local_graph(&d, 0).expect("depth1");
+        assert_eq!(ids_of(&g1), ["n0", "n1", "n2"]);
+        assert_eq!(g1.edges, vec![(0, 1), (0, 2)]); // no leaf-leaf (1,2)
+        let g2 = local_graph_depth(&d, 0, 2).expect("depth2");
+        assert_eq!(ids_of(&g2), ["n0", "n1", "n2", "n3"]);
+        assert_eq!(g2.edges, vec![(0, 1), (0, 2), (1, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn local_graph_dedupes_parallel_and_drops_self_loops() {
+        let d = data(2, &[(0, 1), (1, 0), (0, 1), (0, 0), (1, 1)]);
+        let g = local_graph(&d, 0).expect("center");
+        assert_eq!(ids_of(&g), ["n0", "n1"]);
+        assert_eq!(g.edges, vec![(0, 1)]);
+        assert_eq!(g.degrees(), vec![1, 1]);
+    }
+
+    #[test]
+    fn local_graph_out_of_range_center_is_none() {
+        let d = data(2, &[(0, 1)]);
+        assert_eq!(local_graph(&d, 2), None);
+        assert_eq!(local_graph(&d, 99), None);
+        assert_eq!(local_graph(&GraphData::default(), 0), None);
+        assert_eq!(local_graph_depth(&d, 99, 3), None);
+    }
+
+    #[test]
+    fn local_graph_depth_zero_is_center_alone() {
+        let d = data(3, &[(0, 1), (0, 2)]);
+        let g = local_graph_depth(&d, 0, 0).expect("center");
+        assert_eq!(ids_of(&g), ["n0"]);
+        assert!(g.edges.is_empty());
+    }
+
+    #[test]
+    fn local_graph_order_center_first_then_original_index() {
+        // Center 2 connected to 3, 0, 1 (scrambled input order + a dup).
+        let d = data(4, &[(2, 3), (2, 0), (2, 1), (0, 2)]);
+        let g = local_graph(&d, 2).expect("center");
+        assert_eq!(ids_of(&g), ["n2", "n0", "n1", "n3"]);
+        assert_eq!(g.edges, vec![(0, 1), (0, 2), (0, 3)]);
+        // Deterministic: a second call is identical.
+        assert_eq!(local_graph(&d, 2), Some(g));
+    }
+
+    #[test]
+    fn node_index_by_id_finds_and_misses() {
+        let d = data(3, &[]);
+        assert_eq!(node_index_by_id(&d, "n2"), Some(2));
+        assert_eq!(node_index_by_id(&d, "n0"), Some(0));
+        assert_eq!(node_index_by_id(&d, "ghost"), None);
+        assert_eq!(node_index_by_id(&GraphData::default(), "n0"), None);
     }
 }

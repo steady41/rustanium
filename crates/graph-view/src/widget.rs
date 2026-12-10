@@ -36,6 +36,16 @@ pub const LABEL_ZOOM: f32 = 1.0;
 /// regardless of zoom.
 pub const LABEL_DEGREE: usize = 8;
 
+/// Edge stroke colour (RGBA floats in [0, 1]). Shared with the SVG
+/// exporter (`crate::export`) so canvas and export cannot drift.
+pub const EDGE_STROKE_RGBA: (f32, f32, f32, f32) = (0.55, 0.60, 0.75, 0.35);
+/// Base node fill colour (RGB floats in [0, 1]), shared with `crate::export`.
+pub const NODE_FILL_RGB: (f32, f32, f32) = (0.36, 0.56, 0.88);
+/// Hovered/dragged node fill colour (RGB floats in [0, 1]).
+pub const NODE_FILL_ACTIVE_RGB: (f32, f32, f32) = (1.0, 0.62, 0.20);
+/// Label text colour (RGB floats in [0, 1]), shared with `crate::export`.
+pub const LABEL_TEXT_RGB: (f32, f32, f32) = (0.92, 0.94, 1.0);
+
 /// Screen-space node radius in pixels for a given degree. Deliberately
 /// zoom-independent (nodes stay grabbable at any zoom); capped so mega-hubs
 /// don't swallow the canvas.
@@ -405,7 +415,12 @@ where
         // so alpha is a constant 0.35 here; weighted edges would map
         // weight -> alpha at exactly this spot.
         let edge_stroke = Stroke {
-            style: Style::Solid(Color::from_rgba(0.55, 0.60, 0.75, 0.35)),
+            style: Style::Solid(Color::from_rgba(
+                EDGE_STROKE_RGBA.0,
+                EDGE_STROKE_RGBA.1,
+                EDGE_STROKE_RGBA.2,
+                EDGE_STROKE_RGBA.3,
+            )),
             width: 1.0,
             ..Default::default()
         };
@@ -422,9 +437,13 @@ where
             let r = node_radius(self.degrees.get(i).copied().unwrap_or(0));
             let active = state.hovered == Some(i) || state.dragging == Some(i);
             let color = if active {
-                Color::from_rgb(1.0, 0.62, 0.20)
+                Color::from_rgb(
+                    NODE_FILL_ACTIVE_RGB.0,
+                    NODE_FILL_ACTIVE_RGB.1,
+                    NODE_FILL_ACTIVE_RGB.2,
+                )
             } else {
-                Color::from_rgb(0.36, 0.56, 0.88)
+                Color::from_rgb(NODE_FILL_RGB.0, NODE_FILL_RGB.1, NODE_FILL_RGB.2)
             };
             frame.fill(&Path::circle(center, r), color);
             if active {
@@ -458,7 +477,7 @@ where
             frame.fill_text(Text {
                 content: node.label.clone(),
                 position: Point::new(s.x + r + 4.0, s.y - 6.0),
-                color: Color::from_rgb(0.92, 0.94, 1.0),
+                color: Color::from_rgb(LABEL_TEXT_RGB.0, LABEL_TEXT_RGB.1, LABEL_TEXT_RGB.2),
                 size: Pixels(12.0),
                 ..Default::default()
             });
