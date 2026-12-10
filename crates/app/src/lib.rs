@@ -481,12 +481,16 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             rebuild_search(app);
         }
         Message::MoveSearchUp => {
-            let count = app.search_results.len();
-            app.palette.move_up(count);
+            if app.search_focused && !app.search_query.is_empty() {
+                let count = app.search_results.len();
+                app.palette.move_up(count);
+            }
         }
         Message::MoveSearchDown => {
-            let count = app.search_results.len();
-            app.palette.move_down(count);
+            if app.search_focused && !app.search_query.is_empty() {
+                let count = app.search_results.len();
+                app.palette.move_down(count);
+            }
         }
         Message::OpenSearchSelected => {
             let picked = app
@@ -500,7 +504,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 }
             }
         }
-        Message::ClearSearch => clear_search(app),
+        Message::ClearSearch => {
+            if app.search_focused || !app.search_query.is_empty() {
+                clear_search(app);
+            }
+        }
         Message::OpenFile(id) => {
             if open_note(app, &id) {
                 clear_search(app);
@@ -699,8 +707,10 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
 /// visible and unsettled (mirrors E's demo gating, plus drag/pan
 /// activity keeps it alive through the layout being unsettled).
 pub fn subscription(app: &App) -> Subscription<Message> {
-    let search_active = app.search_focused && !app.search_query.is_empty();
-    let mut subs: Vec<Subscription<Message>> = vec![keyboard::listen().filter_map(move |event| {
+    // NOTE: the filter_map closure must be non-capturing (iced
+    // const-checks this), so search arrow/escape gating on the
+    // focused flag happens in `update`, not here.
+    let mut subs: Vec<Subscription<Message>> = vec![keyboard::listen().filter_map(|event| {
         match event {
             keyboard::Event::KeyPressed {
                 key,
@@ -726,15 +736,13 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                     }
                     return None;
                 }
-                if search_active {
-                    if let Key::Named(named) = key.as_ref() {
-                        return match named {
-                            Named::ArrowUp => Some(Message::MoveSearchUp),
-                            Named::ArrowDown => Some(Message::MoveSearchDown),
-                            Named::Escape => Some(Message::ClearSearch),
-                            _ => None,
-                        };
-                    }
+                if let Key::Named(named) = key.as_ref() {
+                    return match named {
+                        Named::ArrowUp => Some(Message::MoveSearchUp),
+                        Named::ArrowDown => Some(Message::MoveSearchDown),
+                        Named::Escape => Some(Message::ClearSearch),
+                        _ => None,
+                    };
                 }
                 None
             }
