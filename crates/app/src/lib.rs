@@ -2474,11 +2474,8 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                 ..
             } => {
                 if modifiers.control() {
-                    // Ctrl+/ may arrive as the named Slash key or as
-                    // the locale character "/" ("?" with Shift held).
-                    if let Key::Named(Named::Slash) = key.as_ref() {
-                        return Some(Message::ToggleShortcuts);
-                    }
+                    // Ctrl+/ arrives as the locale character "/" (or "?"
+                    // with Shift held); iced 0.14 has no Named::Slash.
                     if let Key::Character(c) = key.as_ref() {
                         if c == "/" || c == "?" {
                             return Some(Message::ToggleShortcuts);
@@ -2653,7 +2650,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 /// floating palette lands). `container` has no `on_press` in iced
 /// 0.14, so there is no click-outside-to-close; Esc / Ctrl+/ /
 /// Close button dismiss it.
-fn shortcuts_overlay() -> Element<'_, Message> {
+fn shortcuts_overlay() -> Element<'static, Message> {
     let mut rows =
         column![text("Keyboard shortcuts").size(16).color(TEXT_PRIMARY)].spacing(SPACE_8);
     for (key, action) in SHORTCUTS {
