@@ -18,7 +18,11 @@ use editor_preview::{
     PreviewBlock,
 };
 use graph_view::{ForceLayout, GraphData, GraphEvent, GraphNode, Viewport};
-use iced::keyboard::{self, key::Named, Key};
+use iced::keyboard::{
+    self,
+    key::{Code, Named, Physical},
+    Key,
+};
 use iced::widget::{button, column, container, pane_grid, row, scrollable, text, text_editor, text_input};
 use iced::{Alignment, Element, Fill, Subscription, Task, Theme};
 use markdown_index::{parse_note, HeadingInfo, Index, NoteId, ParsedNote};
@@ -45,6 +49,100 @@ const GOTO_ID: iced::widget::Id = iced::widget::Id::new("rustanium-goto");
 const GRAPH_MIN_SCALE: f32 = 0.05;
 const GRAPH_MAX_SCALE: f32 = 8.0;
 const SEARCH_MAX_RESULTS: usize = 8;
+
+// Editor font zoom (Ctrl+= / Ctrl+- / Ctrl+0). Bounds rationale: 10px is
+// still legible for dense editing, 32px is double the default without
+// making line lengths absurd in the 240px-sidebar layout. The copy sets
+// no explicit editor size today, so the default here mirrors iced's own
+// renderer default (Settings::default_text_size = Pixels(16.0); the
+// TextEditor falls back to renderer.default_size() when .size() unset),
+// which keeps the initial render pixel-identical to before this patch.
+// State invariant: integer-valued f32 only (init + whole steps below).
+const EDITOR_FONT_DEFAULT: f32 = 16.0;
+const EDITOR_FONT_MIN: f32 = 10.0;
+const EDITOR_FONT_MAX: f32 = 32.0;
+const EDITOR_FONT_STEP: f32 = 1.0;
+
+/// One step up, snapped to whole numbers: (floor(size) + 1) clamped to
+/// [MIN, MAX]. Integer input moves by exactly one step (16 -> 17);
+/// fractional input snaps to the next whole size strictly above it
+/// (16.5 -> 17), which cannot occur from UI state but keeps the pure
+/// helper total and deterministic. At the max bound it stays (32 -> 32).
+fn zoom_in(size: f32) -> f32 {
+    (size.floor() + EDITOR_FONT_STEP).clamp(EDITOR_FONT_MIN, EDITOR_FONT_MAX)
+}
+
+/// One step down, snapped to whole numbers: (ceil(size) - 1) clamped to
+/// [MIN, MAX] (16 -> 15; 16.5 -> 16; at the min bound it stays, 10 -> 10).
+fn zoom_out(size: f32) -> f32 {
+    (size.ceil() - EDITOR_FONT_STEP).clamp(EDITOR_FONT_MIN, EDITOR_FONT_MAX)
+}
+
+/// Reset size: the (pre-patch) iced default editor size.
+fn zoom_reset() -> f32 {
+    EDITOR_FONT_DEFAULT
+}
+
+/// Display percentage relative to the default size, rounded half away
+/// from zero via f32::round (10 -> 63, since 10/16*100 = 62.5).
+fn zoom_percent(size: f32) -> u16 {
+    (size / EDITOR_FONT_DEFAULT * 100.0).round() as u16
+}
+
+/// A zoom gesture abstracted from iced/hotkey plumbing so the mapping is
+/// unit-testable without a keyboard event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZoomAction {
+    In,
+    Out,
+    Reset,
+}
+
+/// The physical key positions that can mean zoom, abstracted from
+/// `keyboard::key::Code` (which has Equal/Minus/Digit0/Numpad* — the
+/// logical `Named` enum has none of these in iced 0.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZoomPhysical {
+    Equal,
+    Minus,
+    Digit0,
+    NumpadAdd,
+    NumpadSubtract,
+    Numpad0,
+    NumpadEqual,
+    Other,
+}
+
+/// Map a Ctrl-chord to a zoom action. Character layer first (`=`, `+`,
+/// `-`, `_`, `0`, `)` — the last two cover the unshifted/shifted US
+/// Digit0 characters; `+`/`_` cover shifted and numpad-logical forms),
+/// then physical-code fallback for layouts where the Equal/Minus/Digit0
+/// or numpad keys yield different characters. Without Ctrl: no action.
+fn zoom_action_for(
+    control: bool,
+    character: Option<&str>,
+    physical: ZoomPhysical,
+) -> Option<ZoomAction> {
+    if !control {
+        return None;
+    }
+    if let Some(c) = character {
+        match c {
+            "=" | "+" => return Some(ZoomAction::In),
+            "-" | "_" => return Some(ZoomAction::Out),
+            "0" | ")" => return Some(ZoomAction::Reset),
+            _ => {}
+        }
+    }
+    match physical {
+        ZoomPhysical::Equal | ZoomPhysical::NumpadAdd | ZoomPhysical::NumpadEqual => {
+            Some(ZoomAction::In)
+        }
+        ZoomPhysical::Minus | ZoomPhysical::NumpadSubtract => Some(ZoomAction::Out),
+        ZoomPhysical::Digit0 | ZoomPhysical::Numpad0 => Some(ZoomAction::Reset),
+        ZoomPhysical::Other => None,
+    }
+}
 
 const WELCOME_MD: &str = "\
 # Welcome to Rustanium
@@ -123,6 +221,10 @@ pub struct App {
     pub external_changed: bool,
     pub preview_blocks: Vec<PreviewBlock>,
     pub current_headings: Vec<String>,
+    // Editor font zoom (Ctrl+= / Ctrl+- / Ctrl+0), session-persistent only.
+    // TODO(settings): persist via the settings file once a font-size key
+    // exists there; do not add ad-hoc persistence.
+    pub editor_font_size: f32,
     /// Headings of the current note with positions (title, 1-based
     /// line_no, ATX level), parallel to `current_headings`. Set by
     /// `refresh_derived` from the same parse as `current_headings`.
@@ -183,12 +285,17 @@ pub enum Message {
     RenameCurrent,
     DeleteCurrent,
     EditorAction(text_editor::Action),
+    /// Open the link under the editor cursor (Ctrl+. chord / button).
+    OpenLinkAtCursor,
     /// Ctrl+G / goto-bar Close button: toggle the goto-line bar.
     ToggleGoto,
     GotoChanged(String),
     /// Enter in the goto input, or the Jump button.
     GotoSubmit,
     SaveNow,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     PollVault,
     AutosaveTick,
     Graph(GraphEvent),
@@ -203,7 +310,13 @@ impl From<GraphEvent> for Message {
 }
 
 pub fn new() -> App {
-    let vault_path = resolve_vault_path();
+    // Session restore (wave-3): read the persisted session first.
+    // Precedence for the vault path: explicit CLI arg / RUSTANIUM_VAULT
+    // always win; otherwise the session vault (only when it still exists
+    // as a directory) wins over the default path. See choose_vault.
+    let session = load_session();
+    let session_vault = session.vault.clone().filter(|p| p.is_dir());
+    let vault_path = choose_vault(explicit_vault_path(), session_vault, default_vault_path());
     // Seed sample notes only into a vault directory the app is about to
     // create itself; never write into a pre-existing (e.g. user-supplied)
     // vault directory. Captured before seed_vault's create_dir_all.
@@ -268,6 +381,7 @@ pub fn new() -> App {
         external_changed: false,
         preview_blocks: Vec::new(),
         current_headings: Vec::new(),
+        editor_font_size: EDITOR_FONT_DEFAULT,
         current_heading_infos: Vec::new(),
         search_query: String::new(),
         search_focused: false,
@@ -292,15 +406,34 @@ pub fn new() -> App {
     };
 
     reindex(&mut app);
-    let first = if app.files.iter().any(|id| id == "Welcome.md") {
-        Some("Welcome.md".to_string())
+    // Restore collapsed folders from the session (only folders that
+    // still exist in this vault), then prefer the session's open note
+    // when it belongs to this vault and still exists; otherwise keep
+    // the existing default-open behaviour (Welcome, else first file).
+    app.collapsed = restored_collapsed(&session.collapsed, &app.files);
+    let session_note = if same_vault_path(session.vault.as_deref(), &app.vault_path) {
+        session
+            .note
+            .clone()
+            .filter(|n| app.files.contains(n))
     } else {
-        app.files.first().cloned()
+        None
     };
+    let first = session_note.or_else(|| {
+        if app.files.iter().any(|id| id == "Welcome.md") {
+            Some("Welcome.md".to_string())
+        } else {
+            app.files.first().cloned()
+        }
+    });
     if let Some(id) = first {
         open_note(&mut app, &id);
     }
     rebuild_search(&mut app);
+    // Record the just-restored/opened session (vault + note + collapsed).
+    // open_note already persisted on its own success path; this covers
+    // the no-note-opened case. No-op when no vault could be opened.
+    persist_session(&app);
     app
 }
 
@@ -308,19 +441,223 @@ pub fn new() -> App {
 // Vault resolution, seeding, indexing
 // ---------------------------------------------------------------------------
 
-fn resolve_vault_path() -> PathBuf {
+/// Explicit vault from CLI arg or `RUSTANIUM_VAULT`, if any. These always
+/// win over the session vault and the default path (see `choose_vault`).
+fn explicit_vault_path() -> Option<PathBuf> {
     if let Some(arg) = env::args().nth(1) {
         if !arg.is_empty() {
-            return PathBuf::from(arg);
+            return Some(PathBuf::from(arg));
         }
     }
     if let Ok(dir) = env::var("RUSTANIUM_VAULT") {
         if !dir.is_empty() {
-            return PathBuf::from(dir);
+            return Some(PathBuf::from(dir));
         }
     }
+    None
+}
+
+/// The default vault path used when nothing explicit or persisted applies.
+fn default_vault_path() -> PathBuf {
     let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
     Path::new(&home).join("Documents").join("RustaniumVault")
+}
+
+/// Vault-path precedence: explicit (arg/env) > session (already filtered
+/// by the caller to an existing directory) > default.
+fn choose_vault(
+    explicit: Option<PathBuf>,
+    session: Option<PathBuf>,
+    default_path: PathBuf,
+) -> PathBuf {
+    explicit.or(session).unwrap_or(default_path)
+}
+
+// ---------------------------------------------------------------------------
+// Session persistence (wave-3 session restore)
+//
+// File `session.txt` in the state dir (see `session_path`), line format:
+//   vault=<path>          (at most one meaningful line; last wins)
+//   note=<note id>        (at most one meaningful line; last wins)
+//   collapsed=<path>      (repeated, one folder per line; deduped on parse)
+// Unknown keys and corrupt lines are ignored. Values have CR/LF stripped
+// on write (paths/note ids cannot contain them in practice). Extension
+// point: when tabs land, add repeated `tab=<note id>` lines the same way;
+// parse/serialize would grow a `tabs` field without changing the format.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SessionData {
+    vault: Option<PathBuf>,
+    note: Option<String>,
+    collapsed: Vec<String>,
+}
+
+fn parse_session(text: &str) -> SessionData {
+    let mut data = SessionData::default();
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some(v) = line.strip_prefix("vault=") {
+            if !v.is_empty() {
+                data.vault = Some(PathBuf::from(v));
+            }
+        } else if let Some(v) = line.strip_prefix("note=") {
+            if !v.is_empty() {
+                data.note = Some(v.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("collapsed=") {
+            if !v.is_empty() && !data.collapsed.iter().any(|c| c == v) {
+                data.collapsed.push(v.to_string());
+            }
+        }
+        // Unknown keys and corrupt lines are ignored (tolerant parse).
+    }
+    data
+}
+
+fn clean_session_value(v: &str) -> String {
+    v.chars().filter(|c| *c != '\r' && *c != '\n').collect()
+}
+
+fn serialize_session(data: &SessionData) -> String {
+    let mut out = String::new();
+    if let Some(v) = &data.vault {
+        out.push_str(&format!("vault={}\n", clean_session_value(&v.to_string_lossy())));
+    }
+    if let Some(n) = &data.note {
+        out.push_str(&format!("note={}\n", clean_session_value(n)));
+    }
+    // Sorted + deduped so the file content is deterministic even though
+    // `collapsed` is a HashSet at rest.
+    let mut collapsed = data.collapsed.clone();
+    collapsed.sort_unstable();
+    collapsed.dedup();
+    for c in &collapsed {
+        out.push_str(&format!("collapsed={}\n", clean_session_value(c)));
+    }
+    out
+}
+
+/// Session file location, mirroring the logging module's state-dir
+/// convention (std-only, `cfg!` branches):
+/// Linux `$XDG_STATE_HOME/rustanium/session.txt` (fallback
+/// `~/.local/state/rustanium/session.txt`); macOS
+/// `~/Library/Application Support/Rustanium/session.txt`; Windows
+/// `%LOCALAPPDATA%\Rustanium\session.txt`.
+fn session_path() -> PathBuf {
+    if cfg!(target_os = "windows") {
+        if let Some(base) = non_empty_env_os("LOCALAPPDATA") {
+            return PathBuf::from(base).join("Rustanium").join("session.txt");
+        }
+    } else if cfg!(target_os = "macos") {
+        if let Some(home) = home_dir_os() {
+            return home
+                .join("Library")
+                .join("Application Support")
+                .join("Rustanium")
+                .join("session.txt");
+        }
+    } else if let Some(state_home) = non_empty_env_os("XDG_STATE_HOME") {
+        return PathBuf::from(state_home).join("rustanium").join("session.txt");
+    }
+    if let Some(home) = home_dir_os() {
+        return home
+            .join(".local")
+            .join("state")
+            .join("rustanium")
+            .join("session.txt");
+    }
+    PathBuf::from(".local")
+        .join("state")
+        .join("rustanium")
+        .join("session.txt")
+}
+
+fn non_empty_env_os(name: &str) -> Option<std::ffi::OsString> {
+    env::var_os(name).filter(|v| !v.is_empty())
+}
+
+fn home_dir_os() -> Option<PathBuf> {
+    non_empty_env_os("HOME")
+        .or_else(|| non_empty_env_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn load_session() -> SessionData {
+    match std::fs::read_to_string(session_path()) {
+        Ok(text) => parse_session(&text),
+        Err(_) => SessionData::default(),
+    }
+}
+
+/// Best-effort session write from live app state. No-op when no vault is
+/// open (never overwrite a good session with a failed startup). Errors
+/// are logged, never propagated. Call sites: `new()` tail (covers the
+/// vault-open moment), `open_note` success, `ToggleFolder`. NOTE for the
+/// vault-picker integration: also call this at the end of the picker's
+/// vault-switch/apply path once the new vault is open+reindexed (the
+/// insertion point is wherever `vault`/`vault_path` are replaced) — that
+/// code does not exist in this base yet.
+fn persist_session(app: &App) {
+    if app.vault.is_none() {
+        return;
+    }
+    let data = SessionData {
+        vault: Some(app.vault_path.clone()),
+        note: app.current_id.clone(),
+        collapsed: app.collapsed.iter().cloned().collect(),
+    };
+    let path = session_path();
+    let result = (|| -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, serialize_session(&data))
+    })();
+    if let Err(e) = result {
+        logging::log_line(&format!("session persist failed: {e}"));
+    }
+}
+
+/// Whether the session vault path and the resolved vault path denote the
+/// same directory: canonicalize both (resolves symlinks/`..`), falling
+/// back to absolutizing against the CWD when canonicalize fails.
+fn same_vault_path(session_vault: Option<&Path>, resolved: &Path) -> bool {
+    fn absolutize(p: &Path) -> PathBuf {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            env::current_dir()
+                .map(|c| c.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        }
+    }
+    fn canon(p: &Path) -> PathBuf {
+        std::fs::canonicalize(p).unwrap_or_else(|_| absolutize(p))
+    }
+    match session_vault {
+        Some(sv) => canon(sv) == canon(resolved),
+        None => false,
+    }
+}
+
+/// Session collapsed folders intersected with folders that still exist
+/// (every parent prefix of a current file id).
+fn restored_collapsed(session_collapsed: &[String], files: &[String]) -> HashSet<String> {
+    let mut folders: HashSet<String> = HashSet::new();
+    for id in files {
+        let parts: Vec<&str> = id.split('/').collect();
+        if parts.len() > 1 {
+            for i in 1..parts.len() {
+                folders.insert(parts[..i].join("/"));
+            }
+        }
+    }
+    session_collapsed
+        .iter()
+        .filter(|c| folders.contains(*c))
+        .cloned()
+        .collect()
 }
 
 /// Create the vault dir if needed. Seed the two sample notes (each only
@@ -798,6 +1135,7 @@ fn open_note(app: &mut App, id: &str) -> bool {
             app.recent.touch(id.to_string());
             refresh_derived(app);
             app.status = format!("opened {id}");
+            persist_session(app);
             true
         }
         Err(e) => {
@@ -805,6 +1143,198 @@ fn open_note(app: &mut App, id: &str) -> bool {
             false
         }
     }
+}
+
+/// Open the link under the editor cursor, if any. Operates on the editor
+/// `Content` regardless of center mode (its cursor state exists in Preview
+/// mode too); on a successful resolve it switches to Editor mode and opens
+/// the target via `open_note` (save-before-switch semantics included).
+/// No link / fenced line: status "no link at cursor". Unresolvable target:
+/// status "unresolved link: <target>". `position.column` is a BYTE index
+/// (cosmic-text cursor index passthrough — see docs in link_at).
+fn open_link_at_cursor(app: &mut App) {
+    let Some(current) = app.current_id.clone() else {
+        app.status = "no link at cursor".to_string();
+        return;
+    };
+    let pos = app.content.cursor().position;
+    let text = app.content.text();
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(&line_text) = lines.get(pos.line) else {
+        app.status = "no link at cursor".to_string();
+        return;
+    };
+    if line_in_fence(&lines, pos.line) {
+        app.status = "no link at cursor".to_string();
+        return;
+    }
+    let Some(target_raw) = link_at(line_text, pos.column) else {
+        app.status = "no link at cursor".to_string();
+        return;
+    };
+    match app.index.resolve(&current, &target_raw) {
+        Some(id) => {
+            app.center = CenterMode::Editor;
+            open_note(app, &id);
+        }
+        None => {
+            app.status = format!("unresolved link: {target_raw}");
+        }
+    }
+}
+
+/// Whether logical line `upto` sits inside a fenced code block (or is a
+/// fence delimiter line itself), mirroring markdown-index's toggle rule.
+fn line_in_fence(lines: &[&str], upto: usize) -> bool {
+    let mut in_fence = false;
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        let delim = t.starts_with("```") || t.starts_with("~~~");
+        if idx == upto {
+            return in_fence || delim;
+        }
+        if delim {
+            in_fence = !in_fence;
+        }
+    }
+    false
+}
+
+/// Raw link target under byte column `byte_col` on `line`, if any.
+///
+/// Constructs recognised (mirroring markdown-index `RawLink` semantics):
+/// wikilinks `[[target]]`, `[[target|alias]]`, `[[target#heading]]` and
+/// embeds `![[target]]`, plus markdown links `[text](dest)` and image
+/// embeds `![alt](dest)` — embeds are included deliberately (a wikilink
+/// embed target opens its note; an image destination simply resolves to
+/// nothing in the caller and lands on the unresolved-link status).
+/// The returned target is stripped to the note part: alias (after `|`)
+/// and `#fragment` are dropped; markdown destinations keep any `.md`.
+/// An empty target (`[[#Heading]]`, `[x]()`) yields `None` — a same-note
+/// heading jump is a separate outline behaviour, not link opening.
+/// Containment is `[start, end)` over the whole construct in original
+/// line bytes: cursor on the opening delimiter counts, on the alias or
+/// heading part counts, just past the closing delimiter does not.
+/// `byte_col` is clamped down to a char boundary first (byte columns
+/// from cosmic-text are always boundaries in practice). Patterns inside
+/// same-line inline code spans never match. Byte scanning only ever
+/// slices at ASCII delimiters, which are always char boundaries, so
+/// multibyte text before/inside constructs is safe.
+fn link_at(line: &str, byte_col: usize) -> Option<String> {
+    let mut col = byte_col.min(line.len());
+    while col > 0 && !line.is_char_boundary(col) {
+        col -= 1;
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Inline code span: skip it entirely (cursor inside => no link).
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            match find_code_close_run(&line[i + run..], run) {
+                Some(close) => {
+                    let end = i + run + close + run;
+                    if col >= i && col < end {
+                        return None;
+                    }
+                    i = end;
+                }
+                None => break,
+            }
+            continue;
+        }
+        // Wikilink, plain or embed.
+        let wiki_prefix = if line[i..].starts_with("![[") {
+            3
+        } else if line[i..].starts_with("[[") {
+            2
+        } else {
+            0
+        };
+        if wiki_prefix > 0 {
+            if let Some(rel) = line[i + wiki_prefix..].find("]]") {
+                let inner_start = i + wiki_prefix;
+                let inner_end = inner_start + rel;
+                let end = inner_end + 2;
+                if col >= i && col < end {
+                    let inner = &line[inner_start..inner_end];
+                    let target = inner.split('|').next().unwrap_or("");
+                    let target = target.split('#').next().unwrap_or("").trim();
+                    if target.is_empty() {
+                        return None;
+                    }
+                    return Some(target.to_string());
+                }
+                i = end;
+                continue;
+            }
+        }
+        // Markdown link or image embed.
+        let md_embed = bytes[i] == b'!' && line[i + 1..].starts_with('[');
+        if bytes[i] == b'[' || md_embed {
+            let bracket = if md_embed { i + 1 } else { i };
+            if let Some((dest, end)) = scan_markdown_link(line, bracket) {
+                if col >= i && col < end {
+                    return dest;
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += line[i..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(1);
+    }
+    None
+}
+
+/// Byte offset of a closing backtick run of exactly `run_len` in `s`.
+fn find_code_close_run(s: &str, run_len: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if run == run_len {
+                return Some(i);
+            }
+            i += run;
+        } else {
+            i += s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        }
+    }
+    None
+}
+
+/// Scan `[text](dest)` at `bracket` (byte index of `[`). On a structural
+/// match returns `(target, end)` where target is the destination's note
+/// part (fragment stripped, `<…>` unwrapped, title dropped; `None` for an
+/// empty destination) and `end` is just past the closing `)`.
+fn scan_markdown_link(line: &str, bracket: usize) -> Option<(Option<String>, usize)> {
+    let after = &line[bracket + 1..];
+    let close_bracket = after.find(']')?;
+    let rest = &after[close_bracket + 1..];
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let close_paren = rest.find(')')?;
+    let end = bracket + 1 + close_bracket + 1 + close_paren + 1;
+    let raw = rest[1..close_paren].trim();
+    let token = if let Some(inner) = raw
+        .strip_prefix('<')
+        .and_then(|r| r.find('>').map(|i| &r[..i]))
+    {
+        inner
+    } else {
+        raw.split_whitespace().next().unwrap_or("")
+    };
+    let note_part = token.split('#').next().unwrap_or("");
+    if note_part.is_empty() {
+        return Some((None, end));
+    }
+    Some((Some(note_part.to_string()), end))
 }
 
 fn clear_search(app: &mut App) {
@@ -1070,6 +1600,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if !app.collapsed.remove(&path) {
                 app.collapsed.insert(path);
             }
+            // Tiny best-effort write per click; keeps the collapsed set
+            // restorable exactly as left.
+            persist_session(app);
         }
         Message::OpenTag(tag) => {
             app.tag_filter = Some(tag.clone());
@@ -1278,11 +1811,31 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 }
             }
         }
+        Message::OpenLinkAtCursor => {
+            open_link_at_cursor(app);
+        }
         Message::SaveNow => {
             // Explicit overwrite: local buffer wins over disk edits.
             if app.current_id.is_some() && (app.dirty || app.external_changed) {
                 save_current(app);
             }
+        }
+        Message::ZoomIn => {
+            // Global app-level zoom like the other Ctrl arms (ungated in
+            // `update`; see `subscription`): it changes no focus and no
+            // note, and Ctrl+<char> is never typed into a text field, so
+            // zooming while search (or a future find input) is focused is
+            // safe and useful. Status mirrors the `saved {id}` pattern.
+            app.editor_font_size = zoom_in(app.editor_font_size);
+            app.status = format!("editor font {}%", zoom_percent(app.editor_font_size));
+        }
+        Message::ZoomOut => {
+            app.editor_font_size = zoom_out(app.editor_font_size);
+            app.status = format!("editor font {}%", zoom_percent(app.editor_font_size));
+        }
+        Message::ZoomReset => {
+            app.editor_font_size = zoom_reset();
+            app.status = format!("editor font {}%", zoom_percent(app.editor_font_size));
         }
         Message::AutosaveTick => {
             if app.current_id.is_none() {
@@ -1440,7 +1993,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
 /// Ctrl+B / Ctrl+Shift+B toggles, Ctrl+E preview, Ctrl+O search focus,
 /// Ctrl+G goto-line, Ctrl+Shift+G graph,
 /// Ctrl+Shift+D open-or-create today's daily note (our binding; Obsidian
-/// leaves its daily-note hotkey unbound by default).
+/// leaves its daily-note hotkey unbound by default),
+/// Ctrl+= / Ctrl+- / Ctrl+0 editor zoom (also numpad forms via the
+/// physical key code; mapping in `zoom_action_for`).
 /// PollVault every 500ms while a vault is open; AutosaveTick every
 /// 200ms while dirty; graph Tick every 16ms only while the graph is
 /// visible and unsettled (mirrors E's demo gating, plus drag/pan
@@ -1453,6 +2008,7 @@ pub fn subscription(app: &App) -> Subscription<Message> {
         match event {
             keyboard::Event::KeyPressed {
                 key,
+                physical_key,
                 modifiers,
                 repeat: false,
                 ..
@@ -1501,6 +2057,58 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                         if c.eq_ignore_ascii_case("d") && modifiers.shift() {
                             return Some(Message::OpenToday);
                         }
+                        // Ctrl+. opens the link at the editor cursor.
+                        // Deliberately NOT Ctrl+Enter: the text editor's
+                        // Enter binding inserts a newline for any Enter
+                        // chord (subscriptions cannot block widget
+                        // handling), so Ctrl+Enter would open AND insert.
+                        if c == "." && !modifiers.shift() {
+                            return Some(Message::OpenLinkAtCursor);
+                        }
+                    }
+                    // Physical-period fallback (layouts where the period
+                    // key yields a different character). The original
+                    // patch spelled this `Named::Period`, but iced 0.14's
+                    // `Named` enum has no Period variant (Period exists
+                    // only as physical `Code::Period`) — ported here to
+                    // the physical code, intent unchanged.
+                    if let Physical::Code(Code::Period) = physical_key {
+                        if !modifiers.shift() {
+                            return Some(Message::OpenLinkAtCursor);
+                        }
+                    }
+                    // Editor zoom (global, ungated — same style as the
+                    // Ctrl+B/E/O/S arms above; the closure cannot read
+                    // app focus flags anyway, and zoom steals no focus).
+                    // Character forms first (=, +, -, 0, shifted variants
+                    // via `zoom_action_for`), physical-code fallback for
+                    // layouts/numpad where the logical char differs or is
+                    // absent (Named has no Equals/Numpad in iced 0.14, so
+                    // Code is the only source for numpad +/-/0). Note the
+                    // `repeat: false` pattern above: holding the chord
+                    // fires once per press, like every other hotkey here.
+                    let zoom_character = match key.as_ref() {
+                        Key::Character(c) => Some(c),
+                        _ => None,
+                    };
+                    let zoom_physical = match physical_key {
+                        Physical::Code(Code::Equal) => ZoomPhysical::Equal,
+                        Physical::Code(Code::Minus) => ZoomPhysical::Minus,
+                        Physical::Code(Code::Digit0) => ZoomPhysical::Digit0,
+                        Physical::Code(Code::NumpadAdd) => ZoomPhysical::NumpadAdd,
+                        Physical::Code(Code::NumpadSubtract) => ZoomPhysical::NumpadSubtract,
+                        Physical::Code(Code::Numpad0) => ZoomPhysical::Numpad0,
+                        Physical::Code(Code::NumpadEqual) => ZoomPhysical::NumpadEqual,
+                        _ => ZoomPhysical::Other,
+                    };
+                    if let Some(action) =
+                        zoom_action_for(modifiers.control(), zoom_character, zoom_physical)
+                    {
+                        return Some(match action {
+                            ZoomAction::In => Message::ZoomIn,
+                            ZoomAction::Out => Message::ZoomOut,
+                            ZoomAction::Reset => Message::ZoomReset,
+                        });
                     }
                     return None;
                 }
@@ -1811,6 +2419,7 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                         to_format,
                     )
                     .style(theme::editor_style)
+                    .size(app.editor_font_size)
                     .height(Fill),
             )
             .padding(SPACE_12)
@@ -1967,6 +2576,32 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
         .into()
 }
 
+/// 1-based `(line, char_column)` for the status bar from a 0-based line
+/// and a **byte** column (iced `Position.column` is a byte offset):
+/// char column = chars before the clamped byte column + 1. The byte
+/// column is clamped to the line length, then walked down to a char
+/// boundary. A tab counts as ONE character (char column, not visual
+/// width — same convention as most editors' column counters). Empty
+/// line → column 1.
+fn display_line_col(
+    cursor_line0: usize,
+    cursor_byte_col: usize,
+    line_text: &str,
+) -> (usize, usize) {
+    let mut end = cursor_byte_col.min(line_text.len());
+    while end > 0 && !line_text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let col1 = line_text[..end].chars().count() + 1;
+    (cursor_line0 + 1, col1)
+}
+
+/// Status segment label, e.g. `"Ln 25, Col 7"` (house style matches the
+/// neighbouring `"N notes"` / `"N words"` segments).
+fn line_col_label(line1: usize, col1: usize) -> String {
+    format!("Ln {line1}, Col {col1}")
+}
+
 fn status_bar(app: &App) -> Element<'_, Message> {
     let vault_name = app
         .vault_path
@@ -1977,6 +2612,25 @@ fn status_bar(app: &App) -> Element<'_, Message> {
         app.content.text().split_whitespace().count()
     } else {
         0
+    };
+    // Ln/Col computed per render from the live cursor (cheap: line() is
+    // O(line), unlike the word count's O(doc) text() above). NOT stored
+    // via refresh_derived: pure caret moves don't change text, so that
+    // funnel never re-runs for them and a stored label would go stale.
+    // Shown in Preview mode too (Content/cursor unchanged by the toggle);
+    // with no note open, dashes (mirrors the always-present words segment,
+    // but 1/1 would falsely claim a caret position).
+    let ln_col = if app.current_id.is_some() {
+        let pos = app.content.cursor().position;
+        let line_text = app
+            .content
+            .line(pos.line)
+            .map(|l| l.text.into_owned())
+            .unwrap_or_default();
+        let (line1, col1) = display_line_col(pos.line, pos.column, &line_text);
+        line_col_label(line1, col1)
+    } else {
+        "Ln —, Col —".to_string()
     };
     let (state_text, state_color) = if app.dirty {
         ("unsaved changes", ACCENT)
@@ -1992,6 +2646,7 @@ fn status_bar(app: &App) -> Element<'_, Message> {
         text(vault_name).size(12).color(TEXT_MUTED),
         text(format!("{} notes", app.files.len())).size(12).color(TEXT_MUTED),
         text(format!("{words} words")).size(12).color(TEXT_MUTED),
+        text(ln_col).size(12).color(TEXT_MUTED),
         text(state_text).size(12).color(state_color),
         text(app.status.clone()).size(12).color(TEXT_MUTED).width(Fill),
         text("local vault").size(12).color(TEXT_MUTED),
@@ -2269,6 +2924,376 @@ mod tests {
     fn goto_graph_chord_other_keys_none() {
         assert_eq!(goto_graph_chord(false, false), None);
         assert_eq!(goto_graph_chord(true, false), None);
+    }
+
+    // -- link at cursor (consolidated from link-at-cursor.patch's
+    //    separate EOF module into this single tests module) --
+    #[test]
+    fn wikilink_plain_and_boundaries() {
+        let line = "See [[My Note]] end";
+        let start = line.find("[[").unwrap();
+        let end = start + "[[My Note]]".len();
+        assert_eq!(link_at(line, start), Some("My Note".to_string()));
+        assert_eq!(link_at(line, start + 5), Some("My Note".to_string()));
+        assert_eq!(link_at(line, end - 1), Some("My Note".to_string()));
+        // Just outside on either side: no match.
+        assert_eq!(link_at(line, start - 1), None);
+        assert_eq!(link_at(line, end), None);
+        assert_eq!(link_at(line, 0), None);
+    }
+
+    #[test]
+    fn wikilink_alias_and_heading_parts_resolve_to_target() {
+        let line = "[[My Note|the note]]";
+        let alias_col = line.find("the").unwrap();
+        assert_eq!(link_at(line, alias_col), Some("My Note".to_string()));
+        let line = "[[Note#Section]]";
+        let heading_col = line.find("Section").unwrap();
+        // Fragment stripped (RawLink semantics); resolve() would strip
+        // it too, but link_at returns the note part only.
+        assert_eq!(link_at(line, heading_col), Some("Note".to_string()));
+        assert_eq!(link_at(line, 2), Some("Note".to_string()));
+    }
+
+    #[test]
+    fn markdown_link_and_boundaries() {
+        let line = "see [docs](folder/note.md#Sec) end";
+        let start = line.find('[').unwrap();
+        let end = line.find(')').unwrap() + 1;
+        assert_eq!(link_at(line, start), Some("folder/note.md".to_string()));
+        assert_eq!(link_at(line, line.find("docs").unwrap()), Some("folder/note.md".to_string()));
+        assert_eq!(link_at(line, end - 1), Some("folder/note.md".to_string()));
+        assert_eq!(link_at(line, end), None);
+        assert_eq!(link_at(line, start - 1), None);
+    }
+
+    #[test]
+    fn embeds_are_openable() {
+        // Decision (documented on link_at): embeds count as links.
+        assert_eq!(link_at("![[Note]]", 0), Some("Note".to_string()));
+        assert_eq!(link_at("![[Note]]", 3), Some("Note".to_string()));
+        assert_eq!(
+            link_at("![alt](pic.png)", 3),
+            Some("pic.png".to_string())
+        );
+    }
+
+    #[test]
+    fn empty_targets_yield_none() {
+        // [[#Heading]] self-link: jump-to-heading is outline behaviour,
+        // not link opening (documented on link_at).
+        assert_eq!(link_at("[[#Heading]]", 3), None);
+        assert_eq!(link_at("[[#Heading]]", 0), None);
+        assert_eq!(link_at("[x]()", 1), None);
+        assert_eq!(link_at("[x]()", 3), None);
+    }
+
+    #[test]
+    fn unicode_before_link_uses_byte_columns() {
+        let line = "café [[我的 Note]] fin";
+        let start = line.find("[[").unwrap();
+        assert_eq!(link_at(line, start), Some("我的 Note".to_string()));
+        // Byte column landing inside the multibyte 'é' clamps down to
+        // its boundary (before the link) and does not match.
+        let inside_e = line.find('é').unwrap() + 1;
+        assert_eq!(link_at(line, inside_e), None);
+        // Column past the end clamps to len and matches nothing.
+        assert_eq!(link_at(line, usize::MAX), None);
+    }
+
+    #[test]
+    fn inline_code_spans_never_match() {
+        let line = "`[[Code]]` [[Real]]";
+        let code_col = line.find("Code").unwrap();
+        assert_eq!(link_at(line, code_col), None);
+        let real_col = line.find("Real").unwrap();
+        assert_eq!(link_at(line, real_col), Some("Real".to_string()));
+        // Unmatched backtick: rest of line is code.
+        assert_eq!(link_at("` [[Note]]", 4), None);
+    }
+
+    #[test]
+    fn multiple_links_pick_the_one_under_cursor() {
+        let line = "[[Alpha]] mid [[Beta]] tail";
+        assert_eq!(
+            link_at(line, line.find("Alpha").unwrap()),
+            Some("Alpha".to_string())
+        );
+        assert_eq!(
+            link_at(line, line.find("Beta").unwrap()),
+            Some("Beta".to_string())
+        );
+        assert_eq!(link_at(line, line.find("mid").unwrap()), None);
+    }
+
+    #[test]
+    fn fence_detection_for_cursor_lines() {
+        let lines = ["```", "[[inside]]", "```", "[[outside]]"];
+        assert!(line_in_fence(&lines, 0)); // delimiter line itself
+        assert!(line_in_fence(&lines, 1));
+        assert!(!line_in_fence(&lines, 3));
+        let lines = ["~~~", "x", "~~~", "y"];
+        assert!(line_in_fence(&lines, 1));
+        assert!(!line_in_fence(&lines, 3));
+    }
+
+    // -- session restore (consolidated from session-restore.patch's
+    //    separate EOF module into this single tests module) --
+    #[test]
+    fn session_roundtrip_incl_unicode_and_spaces() {
+        let data = SessionData {
+            vault: Some(PathBuf::from("/home/üser/我的 Notes")),
+            note: Some("folder/我的 note.md".to_string()),
+            // Already in serialized (sorted) order: 'a' < '资'.
+            collapsed: vec!["a/b".to_string(), "资料".to_string()],
+        };
+        assert_eq!(parse_session(&serialize_session(&data)), data);
+    }
+
+    #[test]
+    fn session_missing_keys_default_and_empty_values_ignored() {
+        assert_eq!(parse_session(""), SessionData::default());
+        assert_eq!(parse_session("unknown=1\n\n"), SessionData::default());
+        // Empty values never override / set anything.
+        let parsed = parse_session("vault=\nnote=\ncollapsed=\n");
+        assert_eq!(parsed, SessionData::default());
+    }
+
+    #[test]
+    fn session_corrupt_lines_ignored_and_last_wins() {
+        let text = "garbage without equals\n\
+                    =orphan\n\
+                    vault=/first\n\
+                    unknown=value\n\
+                    note=first.md\n\
+                    vault=/second\n\
+                    note\n\
+                    note=second.md\n\
+                    collapsed=d1\n\
+                    collapsed=d2\n\
+                    collapsed=d1\n";
+        let parsed = parse_session(text);
+        assert_eq!(parsed.vault, Some(PathBuf::from("/second")));
+        assert_eq!(parsed.note.as_deref(), Some("second.md"));
+        // Deduped, first-seen order preserved on parse.
+        assert_eq!(parsed.collapsed, vec!["d1".to_string(), "d2".to_string()]);
+    }
+
+    #[test]
+    fn session_parse_tolerates_crlf() {
+        let parsed = parse_session("vault=/tmp/v\r\nnote=a.md\r\ncollapsed=f\r\n");
+        assert_eq!(parsed.vault, Some(PathBuf::from("/tmp/v")));
+        assert_eq!(parsed.note.as_deref(), Some("a.md"));
+        assert_eq!(parsed.collapsed, vec!["f".to_string()]);
+    }
+
+    #[test]
+    fn session_serialize_sorts_collapsed_and_strips_newlines() {
+        let data = SessionData {
+            vault: Some(PathBuf::from("/tmp/a\nnote=evil")),
+            note: Some("x.md".to_string()),
+            collapsed: vec!["z".to_string(), "a".to_string(), "z".to_string()],
+        };
+        let text = serialize_session(&data);
+        // Sorted + deduped collapsed lines.
+        assert!(text.contains("collapsed=a\ncollapsed=z\n"));
+        // An embedded newline in a value cannot forge extra keys: the
+        // value is flattened onto the vault line and parse stays sane.
+        let parsed = parse_session(&text);
+        assert_eq!(parsed.vault, Some(PathBuf::from("/tmp/anote=evil")));
+        assert_eq!(parsed.note.as_deref(), Some("x.md"));
+        assert_eq!(parsed.collapsed, vec!["a".to_string(), "z".to_string()]);
+    }
+
+    #[test]
+    fn choose_vault_precedence() {
+        let explicit = PathBuf::from("/explicit");
+        let session = PathBuf::from("/session");
+        let default = PathBuf::from("/default");
+        // Explicit always wins.
+        assert_eq!(
+            choose_vault(Some(explicit.clone()), Some(session.clone()), default.clone()),
+            explicit
+        );
+        assert_eq!(choose_vault(Some(explicit.clone()), None, default.clone()), explicit);
+        // Session wins over default when there is no explicit path.
+        assert_eq!(choose_vault(None, Some(session.clone()), default.clone()), session);
+        // Default is the fallback.
+        assert_eq!(choose_vault(None, None, default.clone()), default);
+    }
+
+    // -- editor font zoom ----------------------------------------------------
+    //
+    // Pure logic only. The Ctrl+=/- subscription arms and the `.size()`
+    // render effect need the GUI (manual QA; see EDITOR_ZOOM.md).
+
+    #[test]
+    fn zoom_in_steps_and_clamps_at_max() {
+        assert_eq!(zoom_in(16.0), 17.0);
+        assert_eq!(zoom_in(10.0), 11.0);
+        assert_eq!(zoom_in(31.0), 32.0);
+        assert_eq!(zoom_in(32.0), EDITOR_FONT_MAX); // stays at the bound
+        assert_eq!(zoom_in(100.0), EDITOR_FONT_MAX);
+    }
+
+    #[test]
+    fn zoom_out_steps_and_clamps_at_min() {
+        assert_eq!(zoom_out(16.0), 15.0);
+        assert_eq!(zoom_out(32.0), 31.0);
+        assert_eq!(zoom_out(11.0), 10.0);
+        assert_eq!(zoom_out(10.0), EDITOR_FONT_MIN); // stays at the bound
+        assert_eq!(zoom_out(0.0), EDITOR_FONT_MIN);
+    }
+
+    #[test]
+    fn zoom_snaps_fractional_sizes_to_integers() {
+        // State invariant is whole-number sizes; helpers snap any
+        // fractional input to the next whole step in their direction.
+        assert_eq!(zoom_in(16.5), 17.0);
+        assert_eq!(zoom_in(16.9), 17.0);
+        assert_eq!(zoom_in(31.9), 32.0);
+        assert_eq!(zoom_out(16.5), 16.0);
+        assert_eq!(zoom_out(16.1), 16.0);
+        assert_eq!(zoom_out(10.1), 10.0);
+        // in/out are inverses on whole sizes.
+        assert_eq!(zoom_out(zoom_in(16.0)), 16.0);
+        assert_eq!(zoom_in(zoom_out(16.0)), 16.0);
+    }
+
+    #[test]
+    fn zoom_reset_is_the_iced_default_size() {
+        // The copy previously set no .size(): iced renderer default 16.
+        assert_eq!(zoom_reset(), 16.0);
+    }
+
+    #[test]
+    fn zoom_percent_rounds_relative_to_default() {
+        let cases = [
+            (10.0, 63),  // 62.5 rounds half away from zero (f32::round)
+            (11.0, 69),  // 68.75
+            (12.0, 75),
+            (13.0, 81),  // 81.25
+            (14.0, 88),  // 87.5
+            (15.0, 94),  // 93.75
+            (16.0, 100), // default
+            (17.0, 106), // 106.25
+            (18.0, 113), // 112.5
+            (20.0, 125),
+            (24.0, 150),
+            (32.0, 200),
+        ];
+        for (size, expected) in cases {
+            assert_eq!(zoom_percent(size), expected, "size={size}");
+        }
+    }
+
+    #[test]
+    fn zoom_action_requires_control() {
+        assert_eq!(zoom_action_for(false, Some("="), ZoomPhysical::Equal), None);
+        assert_eq!(
+            zoom_action_for(false, Some("+"), ZoomPhysical::NumpadAdd),
+            None
+        );
+        assert_eq!(zoom_action_for(false, Some("0"), ZoomPhysical::Digit0), None);
+        assert_eq!(zoom_action_for(false, None, ZoomPhysical::NumpadSubtract), None);
+    }
+
+    #[test]
+    fn zoom_action_character_layer() {
+        let cases = [
+            ("=", ZoomAction::In),
+            ("+", ZoomAction::In), // shifted US Equal / numpad logical
+            ("-", ZoomAction::Out),
+            ("_", ZoomAction::Out), // shifted US Minus
+            ("0", ZoomAction::Reset),
+            (")", ZoomAction::Reset), // shifted US Digit0
+        ];
+        for (c, expected) in cases {
+            assert_eq!(
+                zoom_action_for(true, Some(c), ZoomPhysical::Other),
+                Some(expected),
+                "char={c}"
+            );
+        }
+        // Ordinary letters never zoom (existing Ctrl+B/E/O/S/D arms own them).
+        assert_eq!(zoom_action_for(true, Some("b"), ZoomPhysical::Other), None);
+        assert_eq!(zoom_action_for(true, Some("="), ZoomPhysical::Other), Some(ZoomAction::In));
+    }
+
+    #[test]
+    fn zoom_action_physical_fallback_and_numpad() {
+        // Layouts where the logical character differs (or is absent):
+        // the physical position decides.
+        assert_eq!(
+            zoom_action_for(true, Some("dead-key"), ZoomPhysical::Equal),
+            Some(ZoomAction::In)
+        );
+        assert_eq!(
+            zoom_action_for(true, None, ZoomPhysical::Minus),
+            Some(ZoomAction::Out)
+        );
+        assert_eq!(
+            zoom_action_for(true, None, ZoomPhysical::Digit0),
+            Some(ZoomAction::Reset)
+        );
+        // Numpad forms (physical Code only; Named has no such variants).
+        assert_eq!(
+            zoom_action_for(true, None, ZoomPhysical::NumpadAdd),
+            Some(ZoomAction::In)
+        );
+        assert_eq!(
+            zoom_action_for(true, None, ZoomPhysical::NumpadSubtract),
+            Some(ZoomAction::Out)
+        );
+        assert_eq!(
+            zoom_action_for(true, None, ZoomPhysical::Numpad0),
+            Some(ZoomAction::Reset)
+        );
+        assert_eq!(
+            zoom_action_for(true, None, ZoomPhysical::NumpadEqual),
+            Some(ZoomAction::In)
+        );
+        assert_eq!(zoom_action_for(true, None, ZoomPhysical::Other), None);
+        // Character layer wins over a mismatching physical code.
+        assert_eq!(
+            zoom_action_for(true, Some("0"), ZoomPhysical::Equal),
+            Some(ZoomAction::Reset)
+        );
+    }
+
+    #[test]
+    fn display_line_col_basic_and_empty() {
+        assert_eq!(display_line_col(0, 0, "hello"), (1, 1));
+        assert_eq!(display_line_col(24, 5, "hello world"), (25, 6));
+        assert_eq!(display_line_col(3, 0, ""), (4, 1)); // empty line -> col 1
+        assert_eq!(display_line_col(0, 99, "abc"), (1, 4)); // clamped to len
+    }
+
+    #[test]
+    fn display_line_col_unicode_and_emoji() {
+        // "a😀b": bytes a=0, 😀=1..5, b=5. Byte col after emoji = 5.
+        assert_eq!(display_line_col(0, 5, "a😀b"), (1, 3));
+        assert_eq!(display_line_col(0, 6, "a😀b"), (1, 4));
+        // Mid-emoji byte col walks down to the previous boundary.
+        assert_eq!(display_line_col(0, 3, "a😀b"), (1, 2));
+        // CJK: each char is 3 bytes; byte col 6 = after 好.
+        assert_eq!(display_line_col(0, 6, "你好x"), (1, 3));
+        // "héllo": é = bytes 1..3; col 2 is mid-char -> clamps to 1.
+        assert_eq!(display_line_col(0, 2, "héllo"), (1, 2));
+        assert_eq!(display_line_col(0, 3, "héllo"), (1, 3));
+    }
+
+    #[test]
+    fn display_line_col_tab_counts_as_one_char() {
+        // Documented convention: char column, not visual width.
+        assert_eq!(display_line_col(0, 1, "\tx"), (1, 2));
+        assert_eq!(display_line_col(0, 2, "\tx"), (1, 3));
+    }
+
+    #[test]
+    fn line_col_label_format() {
+        assert_eq!(line_col_label(25, 7), "Ln 25, Col 7");
+        assert_eq!(line_col_label(1, 1), "Ln 1, Col 1");
     }
 }
 
