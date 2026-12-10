@@ -184,3 +184,131 @@ nothing in this wave remains outstanding.
   `cd ~/Documents/notes && git log --oneline -5 && gh run list --limit 3`
   then confirm the pause-note commit's CI run is green before any
   wave-2b work. Still no local cargo — CI only.
+
+## Wave 2B (stage A wiring + stage B integration) — complete, CI green
+
+`crates/app` now wires the real vault in: resolution
+(arg → `RUSTANIUM_VAULT` → `~/Documents/RustaniumVault`) with seeded
+Welcome/Getting-Started notes, full index build, 500 ms poll +
+watcher reindex, nested collapsible file tree, highlighted
+`text_editor` (MarkdownHighlighter turbofish) with 600 ms-debounced
+autosave, create/rename/delete (rename rewrites links vault-wide),
+preview mode (Ctrl+E, `preview_view` in a scrollable; preview links
+styled but **not clickable**), quick switcher (rank + recency,
+dropdown in sidebar), graph center mode (E's lib canvas widget,
+16 ms tick only while unsettled), real right panel (backlinks /
+outgoing / tags / outline) and real status bar. Details and contract
+assumptions: `crates/app/WAVE2B_STAGE_A.md`. No local cargo was run;
+everything below was verified in GitHub Actions only.
+
+Commits (main, all pushed): `f5fe119` stage-A integration (all six
+crates' wave-2B work) → fix1 `2952277` → fix2 `fcd9689` → fix3
+`7b2a5db` → fix4 `786e0a7` (first green; also folds in the security
+one-liners: `.gitignore` +`.env`/`*.pem`/`*.key`, workflow
+`permissions: contents: read`) → gap fixes `cc9f8fb` → review fixes
+`bd7173e` → lock `2e1e4b2` (final code commit; regenerated
+`Cargo.lock` committed via the `workspace-cargo-lock` artifact
+route, diff = app's new path deps only). This report section rides
+in a following docs commit with `[skip ci]`.
+
+CI runs (https://github.com/steady41/rustanium/actions/runs/<id>):
+48481825355 `f5fe119` failure 49s · 48482015011 `2952277` failure
+43s · 48482163911 `fcd9689` failure 1m32s · 48482440745 `7b2a5db`
+failure 59s (release step) · **48482633187 `786e0a7` success 1m56s**
+· 48482918871 `cc9f8fb` success 1m20s · 48483142405 `bd7173e`
+success 56s · **48483319699 `2e1e4b2` success 1m21s (final code
+run)**. Four compile-fix pushes (budget was 12), then gap + review +
+lock pushes, all green. Artifact **`rustanium-linux-x64`**
+(`target/release/rustanium`, 7-day retention) confirmed uploading
+on every green run.
+
+Tests (`cargo test --workspace`, from final green run logs):
+**91 passed, 0 failed** — editor-preview 20, graph-view 14,
+markdown-index 22, switcher 20, vault-core 15 (integration),
+app 0, doc-tests 0.
+
+Compile fixes demanded by CI (integration only, no new features):
+1. `2952277` editor-preview `preview_widget.rs`: pattern binding
+   `text` shadowed the `text` widget fn — renamed to `code`.
+2. `fcd9689` app adapter fn `canvas` clashed with the imported
+   module (renamed `graph_canvas`, qualified `iced::widget::canvas`);
+   `HashSet::swap_remove` → `remove`; padding literal `0` → `0.0`;
+   dropped `.width(Fill)` on `text_editor` (its width takes Pixels
+   in 0.14, and the wave-1 demo never set it).
+3. `7b2a5db` iced `Subscription::filter_map` const-rejects capturing
+   closures — search-key gating moved from a captured bool into
+   `update` (arrows/Escape now gated on the focused flag there).
+4. `786e0a7` release-profile failure: `debug_assert_partition` was
+   `#[cfg(debug_assertions)]` but called unconditionally — gated
+   the call. (Dev profile/test/check all passed before this.)
+
+Post-green app fixes (gap analysis + static review, own commits):
+- `cc9f8fb` gap: tag clicks now build the dropdown from exact IDs
+  in `index.all_tags()` order (new `tag_filter` mode; cleared on
+  typing/Escape/open) instead of feeding tags through title-only
+  `rank`; Enter with zero results creates a sanitized `<query>.md`
+  via `create_unique` and opens it.
+- `bd7173e` review: (1) no-current dirty trap fixed — edit actions
+  ignored while `current_id` is None, AutosaveTick clears stray
+  dirty; (2) last-saved-text snapshot guard — own autosave echoes
+  no longer read as external edits, poll reloads only when clean,
+  autosave is blocked while `external_changed`, and Ctrl+S
+  (`SaveNow`) explicitly overwrites disk and refreshes the snapshot.
+
+Remaining known MVP limits (condensed): 500 ms polling + full
+reindex per watcher batch incl. own-autosave echo; no
+create/rename/delete dialogs (rename target always
+`"<stem> renamed.md"`, fails if taken); graph node click does not
+open the note; graph fit uses an assumed pane size, no refit on
+resize, and the graph rebuilds after reindex; outline click-jump
+is a no-op (headings carry no line numbers); preview links are not
+clickable; search focus is flag-approximated (no `on_focus` in
+iced 0.14; Enter uses real `on_submit`); `switcher::search_contents`
+not wired into the dropdown; preview/headings recompute per
+text-changing keystroke; external-edit conflicts keep local text
+until Ctrl+S (no merge UI).
+
+Wave-3 backlog (recorded, not implemented):
+- Perf (~/Documents/notes-wave1/perf-audit/PERF.md): PollVault
+  full reindex per batch incl. own-echo, consume event IDs +
+  incremental upsert/remove; mtime-keyed skip cache in reindex
+  (scan mtimes currently discarded); markdown-index `resolve()`
+  O(L×N) + uncached `outgoing`/`all_tags` per view — per-generation
+  maps/caches; smaller: preview parses even in Editor mode,
+  per-frame `content.text()` word count, graph rebuild+refit after
+  reindex, 500 ms poll wakeups. Highlighter re-feed verified NOT a
+  whole-doc cost.
+- Security (~/Documents/notes-wave1/security-audit/SECURITY.md;
+  worst severity Low, secrets clean): symlinked-dir vault escape
+  (patch queued below), `cargo audit` CI job, branch protection on
+  main (maintainer setting), pin actions to SHAs (optional).
+- Graph stale-while-open / rebuild-reseed (review finding 3):
+  backlog, unfixed by design this wave.
+
+Post-green patch queue (**recorded only — nothing applied** until
+the orchestrator's wave-3 trigger; re-run `git apply --check`
+immediately before each apply, port manually if stale). Ready
+(apply-check passed at prep): 1) `notes-wave1/logging-plan/
+rustanium-logging.patch` (+ LOGGING_PLAN.md); 2) `notes-wave1/
+seed-fix/seed-fix.patch` (seed only app-created vaults); 3)
+`notes-wave1/security-fix/vault-symlink.patch` (vault containment;
+uniform reject incl. delete-through-symlink — confirm at apply);
+4) `notes-wave1/a11y-fix-patch/a11y-fix.patch` (Ctrl+N/Ctrl+G,
+editor selection contrast, search focus ring; before design theme);
+5) `notes-wave1/heading-lines-patch/heading-lines.patch`
+(HeadingInfo line_no/level; before aliases); 6) `notes-wave1/
+aliases-patch/aliases.patch` (frontmatter aliases; after
+heading-lines, manual ParsedNote merge expected); 7) `notes-wave1/
+daily-note-patch/daily-note.patch` (OpenToday, Ctrl+Shift+D);
+8) `notes-wave1/graph-node-open-patch/graph-node-open.patch`
+(OpenNode click event); 9) `notes-wave1/preview-links-patch/
+preview-links.patch` (clickable preview links); 10) `notes-wave1/
+design-prototype/theme-design.patch` + fonts per its ASSETS.md
+(before design-wiring). In prep (not ready): `content-search-patch/`,
+`palette-patch/`, `design-wiring-patch/`. Already landed in wave 2B
+above (not in queue): gap tag-click/create-on-unmatched, review
+dirty-trap/snapshot guard, security `.gitignore`/CI-permissions
+one-liners. Suggested apply order: logging → seed → symlink →
+a11y → heading-lines → aliases → daily-note → graph-open →
+preview-links → design theme+fonts → design-wiring →
+content-search → palette; push + CI-green between patches.
