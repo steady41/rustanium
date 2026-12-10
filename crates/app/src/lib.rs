@@ -105,6 +105,10 @@ pub struct App {
     pub content: text_editor::Content,
     pub dirty: bool,
     pub last_edit: Option<Instant>,
+    /// Text as last known on disk for the current note (set on load
+    /// and on every successful save). Lets PollVault tell our own
+    /// autosave echoes apart from external edits.
+    pub last_saved_text: String,
     pub external_changed: bool,
     pub preview_blocks: Vec<PreviewBlock>,
     pub current_headings: Vec<String>,
@@ -147,6 +151,7 @@ pub enum Message {
     RenameCurrent,
     DeleteCurrent,
     EditorAction(text_editor::Action),
+    SaveNow,
     PollVault,
     AutosaveTick,
     Graph(GraphEvent),
@@ -203,6 +208,7 @@ pub fn new() -> App {
         content: text_editor::Content::new(),
         dirty: false,
         last_edit: None,
+        last_saved_text: String::new(),
         external_changed: false,
         preview_blocks: Vec::new(),
         current_headings: Vec::new(),
@@ -332,10 +338,12 @@ fn save_current(app: &mut App) -> bool {
     let (Some(vault), Some(id)) = (app.vault.clone(), app.current_id.clone()) else {
         return false;
     };
-    match vault.save(&id, &app.content.text()) {
+    let text = app.content.text();
+    match vault.save(&id, &text) {
         Ok(()) => {
             app.dirty = false;
             app.external_changed = false;
+            app.last_saved_text = text;
             app.status = format!("saved {id}");
             true
         }
@@ -361,6 +369,7 @@ fn open_note(app: &mut App, id: &str) -> bool {
             app.content = text_editor::Content::with_text(&text);
             app.dirty = false;
             app.external_changed = false;
+            app.last_saved_text = text.clone();
             app.recent.touch(id.to_string());
             refresh_derived(app);
             app.status = format!("opened {id}");
@@ -605,6 +614,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         app.current_id = Some(new_id.clone());
                         if let Ok(text) = vault.load(&new_id) {
                             app.content = text_editor::Content::with_text(&text);
+                            app.last_saved_text = text;
                             app.dirty = false;
                             app.external_changed = false;
                             refresh_derived(app);
@@ -625,6 +635,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         app.content = text_editor::Content::new();
                         app.dirty = false;
                         app.last_edit = None;
+                        app.last_saved_text.clear();
                         app.external_changed = false;
                         refresh_derived(app);
                         rebuild_search(app);
@@ -635,22 +646,42 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::EditorAction(action) => {
-            let before = app.content.text();
-            app.content.perform(action);
-            let after = app.content.text();
-            if before != after {
-                app.dirty = true;
-                app.last_edit = Some(Instant::now());
-                refresh_derived(app);
+            // No-current trap guard: with no note open, edit actions
+            // are ignored entirely so dirty can never get stuck set
+            // with nothing to save (which would block every switch).
+            if app.current_id.is_some() {
+                let before = app.content.text();
+                app.content.perform(action);
+                let after = app.content.text();
+                if before != after {
+                    app.dirty = true;
+                    app.last_edit = Some(Instant::now());
+                    refresh_derived(app);
+                }
+            }
+        }
+        Message::SaveNow => {
+            // Explicit overwrite: local buffer wins over disk edits.
+            if app.current_id.is_some() && (app.dirty || app.external_changed) {
+                save_current(app);
             }
         }
         Message::AutosaveTick => {
-            let due = app
-                .last_edit
-                .map(|t| t.elapsed() > Duration::from_millis(600))
-                .unwrap_or(true);
-            if app.dirty && due {
-                save_current(app);
+            if app.current_id.is_none() {
+                // Belt-and-braces for the no-current trap.
+                app.dirty = false;
+                app.last_edit = None;
+            } else if app.external_changed {
+                // Blocked: disk has a newer external version; only
+                // Ctrl+S (SaveNow) may overwrite it.
+            } else {
+                let due = app
+                    .last_edit
+                    .map(|t| t.elapsed() > Duration::from_millis(600))
+                    .unwrap_or(true);
+                if app.dirty && due {
+                    save_current(app);
+                }
             }
         }
         Message::PollVault => {
@@ -666,17 +697,21 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                     (app.vault.clone(), app.current_id.clone())
                 {
                     if app.files.contains(&current) {
-                        if let Ok(text) = vault.load(&current) {
-                            if text != app.content.text() {
-                                if app.dirty {
-                                    app.external_changed = true;
-                                    app.status =
-                                        format!("{current} changed on disk - kept your edits");
-                                } else {
-                                    app.content = text_editor::Content::with_text(&text);
-                                    refresh_derived(app);
-                                    app.status = format!("reloaded {current} from disk");
-                                }
+                        if let Ok(disk) = vault.load(&current) {
+                            if disk == app.last_saved_text || disk == app.content.text() {
+                                // Own autosave echo (or disk already
+                                // matches the buffer): not external.
+                            } else if app.dirty {
+                                app.external_changed = true;
+                                app.status = format!(
+                                    "{current} changed on disk - autosave paused, Ctrl+S to overwrite"
+                                );
+                            } else {
+                                app.content = text_editor::Content::with_text(&disk);
+                                app.last_saved_text = disk;
+                                app.external_changed = false;
+                                refresh_derived(app);
+                                app.status = format!("reloaded {current} from disk");
                             }
                         }
                     } else {
@@ -684,6 +719,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         app.content = text_editor::Content::new();
                         app.dirty = false;
                         app.last_edit = None;
+                        app.last_saved_text.clear();
                         app.external_changed = false;
                         refresh_derived(app);
                         app.status = format!("{current} was deleted on disk");
@@ -776,6 +812,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                         }
                         if c.eq_ignore_ascii_case("o") && !modifiers.shift() {
                             return Some(Message::FocusSearch);
+                        }
+                        if c.eq_ignore_ascii_case("s") && !modifiers.shift() {
+                            return Some(Message::SaveNow);
                         }
                     }
                     return None;
