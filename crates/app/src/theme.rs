@@ -3,7 +3,7 @@
 
 use iced::border;
 use iced::theme::Palette;
-use iced::widget::{button, container, text_input};
+use iced::widget::{button, container, text_editor, text_input};
 use iced::{Background, Border, Color, Theme};
 
 // Spacing scale (logical px).
@@ -103,17 +103,34 @@ pub fn nav_button_style(selected: bool) -> impl Fn(&Theme, button::Status) -> bu
 }
 
 /// Search field style: floating surface, muted placeholder.
-pub fn search_style(_theme: &Theme, _status: text_input::Status) -> text_input::Style {
+/// Focused: accent border (visible focus ring, A11Y.md R1); every other
+/// status keeps the original hairline border unchanged.
+pub fn search_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let (border_color, border_width) = if matches!(status, text_input::Status::Focused { .. }) {
+        (ACCENT, 2.0)
+    } else {
+        (BORDER, 1.0)
+    };
     text_input::Style {
         background: Background::Color(SURFACE_FLOATING),
         border: Border {
-            color: BORDER,
-            width: 1.0,
+            color: border_color,
+            width: border_width,
             radius: border::radius(RADIUS_MD),
         },
         icon: TEXT_MUTED,
         placeholder: TEXT_MUTED,
         value: TEXT_PRIMARY,
         selection: ACCENT_SOFT,
+    }
+}
+
+/// Editor style: the iced default in every respect except the selection
+/// fill, which uses ACCENT_SOFT instead of the derived palette
+/// `primary.weak` (contrast rationale: A11Y.md R2).
+pub fn editor_style(theme: &Theme, status: text_editor::Status) -> text_editor::Style {
+    text_editor::Style {
+        selection: ACCENT_SOFT,
+        ..text_editor::default(theme, status)
     }
 }

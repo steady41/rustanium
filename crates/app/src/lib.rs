@@ -39,6 +39,7 @@ use theme::{
 const LEFT_WIDTH: f32 = 240.0;
 const RIGHT_WIDTH: f32 = 260.0;
 const SEARCH_ID: iced::widget::Id = iced::widget::Id::new("rustanium-search");
+const EDITOR_ID: iced::widget::Id = iced::widget::Id::new("rustanium-editor");
 const GRAPH_MIN_SCALE: f32 = 0.05;
 const GRAPH_MAX_SCALE: f32 = 8.0;
 const SEARCH_MAX_RESULTS: usize = 8;
@@ -740,6 +741,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ClearSearch => {
             if app.search_focused || !app.search_query.is_empty() {
                 clear_search(app);
+                // Escape while searching: hand keyboard focus back to the
+                // editor so typing continues in the note (A11Y.md R5).
+                task = iced::widget::operation::focus(EDITOR_ID);
             }
         }
         Message::OpenFile(id) => {
@@ -1054,6 +1058,12 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                         if c.eq_ignore_ascii_case("o") && !modifiers.shift() {
                             return Some(Message::FocusSearch);
                         }
+                        if c.eq_ignore_ascii_case("n") && !modifiers.shift() {
+                            return Some(Message::CreateNote);
+                        }
+                        if c.eq_ignore_ascii_case("g") && !modifiers.shift() {
+                            return Some(Message::ShowGraph);
+                        }
                         if c.eq_ignore_ascii_case("s") && !modifiers.shift() {
                             return Some(Message::SaveNow);
                         }
@@ -1343,9 +1353,11 @@ fn center_pane(app: &App) -> Element<'_, Message> {
             }
             CenterMode::Editor => container(
                 text_editor(&app.content)
+                    .id(EDITOR_ID)
                     .placeholder("Write markdown…")
                     .on_action(Message::EditorAction)
                     .highlight_with::<MarkdownHighlighter>(MarkdownSettings, to_format)
+                    .style(theme::editor_style)
                     .height(Fill),
             )
             .padding(SPACE_12)
