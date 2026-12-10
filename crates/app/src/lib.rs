@@ -21,7 +21,7 @@ use graph_view::{ForceLayout, GraphData, GraphEvent, GraphNode, Viewport};
 use iced::keyboard::{self, key::Named, Key};
 use iced::widget::{button, column, container, pane_grid, row, scrollable, text, text_editor, text_input};
 use iced::{Alignment, Element, Fill, Subscription, Task, Theme};
-use markdown_index::{parse_note, Index};
+use markdown_index::{parse_note, HeadingInfo, Index};
 use switcher::{rank, Candidate, PaletteState, RecentNotes};
 use vault_core::{Vault, VaultEvent};
 
@@ -115,6 +115,10 @@ pub struct App {
     pub external_changed: bool,
     pub preview_blocks: Vec<PreviewBlock>,
     pub current_headings: Vec<String>,
+    /// Headings of the current note with positions (title, 1-based
+    /// line_no, ATX level), parallel to `current_headings`. Set by
+    /// `refresh_derived` from the same parse as `current_headings`.
+    pub current_heading_infos: Vec<HeadingInfo>,
     // Quick switcher.
     pub search_query: String,
     pub search_focused: bool,
@@ -153,6 +157,7 @@ pub enum Message {
     OpenPreviewLink(String),
     ToggleFolder(String),
     OpenTag(String),
+    JumpToHeading(usize),
     CreateNote,
     OpenToday,
     RenameCurrent,
@@ -237,6 +242,7 @@ pub fn new() -> App {
         external_changed: false,
         preview_blocks: Vec::new(),
         current_headings: Vec::new(),
+        current_heading_infos: Vec::new(),
         search_query: String::new(),
         search_focused: false,
         palette: PaletteState::new(),
@@ -349,6 +355,27 @@ fn path_tail(path: &Path) -> String {
 
 fn file_label(id: &str) -> String {
     id.rsplit('/').next().unwrap_or(id).to_string()
+}
+
+/// Folder prefixes containing `id`, shallowest first:
+/// `"a/b/c.md"` -> `["a", "a/b"]`; a root file (`"Welcome.md"`) -> `[]`.
+/// Mirrors the folder-prefix construction in `tree_rows`; note ids are
+/// file paths, so a trailing-slash id never occurs (the last segment is
+/// the file name and is not itself an ancestor).
+fn ancestor_paths(id: &str) -> Vec<String> {
+    let segments: Vec<&str> = id.split('/').collect();
+    let mut out = Vec::new();
+    let mut prefix = String::new();
+    for segment in &segments[..segments.len().saturating_sub(1)] {
+        if prefix.is_empty() {
+            prefix = segment.to_string();
+        } else {
+            prefix.push('/');
+            prefix.push_str(segment);
+        }
+        out.push(prefix.clone());
+    }
+    out
 }
 
 fn renamed_id(old: &str) -> String {
@@ -516,7 +543,68 @@ fn create_today_note(vault: &Vault, daily_id: &str) -> std::io::Result<()> {
 fn refresh_derived(app: &mut App) {
     let text = app.content.text();
     app.preview_blocks = render_preview(&text);
-    app.current_headings = parse_note(&text).headings;
+    let parsed = parse_note(&text);
+    app.current_headings = parsed.headings.clone();
+    // `heading_infos` is parallel to `headings` once the heading-lines
+    // patch is applied to markdown-index. Fallback (should not happen
+    // then): if infos are missing but titles exist, derive positions by
+    // scanning the text for the titles in order, instead of panicking
+    // or leaving the outline without jump targets.
+    app.current_heading_infos = if parsed.heading_infos.is_empty()
+        && !parsed.headings.is_empty()
+    {
+        fallback_heading_infos(&text, &parsed.headings)
+    } else {
+        parsed.heading_infos
+    };
+}
+
+/// Best-effort positions for `headings` (titles only) by scanning `text`
+/// lines for a matching ATX heading line, in document order. Fence- and
+/// frontmatter-unaware by design: it only runs if `parse_note` returned
+/// titles without infos, which cannot happen post-heading-lines-patch.
+/// Titles that match no line get line 1 / level 1 (no panic, no gaps in
+/// the vec), keeping the outline renderable.
+fn fallback_heading_infos(text: &str, headings: &[String]) -> Vec<HeadingInfo> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::with_capacity(headings.len());
+    let mut start = 0usize;
+    for title in headings {
+        let mut found: Option<(usize, u8)> = None;
+        for (idx, line) in lines.iter().enumerate().skip(start) {
+            let s = line.trim_start();
+            let hashes = s.chars().take_while(|&c| c == '#').count();
+            if hashes == 0 || hashes > 6 {
+                continue;
+            }
+            let rest = &s[hashes..];
+            if !rest.starts_with(|c: char| c.is_whitespace()) {
+                continue;
+            }
+            let mut t = rest.trim();
+            if t.ends_with('#') {
+                let stripped = t.trim_end_matches('#');
+                if stripped.is_empty() {
+                    continue;
+                }
+                if stripped.ends_with(|c: char| c.is_whitespace()) {
+                    t = stripped.trim_end();
+                }
+            }
+            if t == title.as_str() && !t.is_empty() {
+                found = Some((idx + 1, hashes as u8));
+                start = idx + 1;
+                break;
+            }
+        }
+        let (line_no, level) = found.unwrap_or((1, 1));
+        out.push(HeadingInfo {
+            title: title.clone(),
+            line_no,
+            level,
+        });
+    }
+    out
 }
 
 fn save_current(app: &mut App) -> bool {
@@ -569,6 +657,11 @@ fn open_note(app: &mut App, id: &str) -> bool {
     match vault.load(&id.to_string()) {
         Ok(text) => {
             app.current_id = Some(id.to_string());
+            // Auto-reveal: expand every folder containing the opened
+            // file in the tree (selection row must be visible).
+            for ancestor in ancestor_paths(id) {
+                app.collapsed.remove(&ancestor);
+            }
             app.content = text_editor::Content::with_text(&text);
             app.dirty = false;
             app.external_changed = false;
@@ -800,6 +893,32 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.search_query = tag;
             app.search_focused = true;
             rebuild_search(app);
+        }
+        Message::JumpToHeading(line_no) => {
+            // Approach (iced 0.14.0, docs.rs `widget::text_editor`):
+            // `Content::move_to(&mut self, cursor: Cursor)` is the only
+            // absolute-position API — "Moves the current cursor to
+            // reflect the given one". There is no `Action::MoveTo`
+            // variant (Action is Move/Select/SelectWord/SelectLine/
+            // SelectAll/Edit/Click/Drag/Scroll{lines}, the last being
+            // relative), and `Cursor` has no `new` constructor, only
+            // pub fields. Reveal-on-move_to (viewport following the
+            // cursor) is not documented; verify in manual QA.
+            if app.current_id.is_some() && line_no >= 1 {
+                // The editor (and its cursor/viewport) only exists in
+                // Editor mode, so jumping from Preview/Graph switches
+                // there (mirrors Message::ShowEditor).
+                app.center = CenterMode::Editor;
+                let last_line = app.content.line_count().saturating_sub(1);
+                let target_line = (line_no - 1).min(last_line);
+                app.content.move_to(text_editor::Cursor {
+                    position: text_editor::Position {
+                        line: target_line,
+                        column: 0,
+                    },
+                    selection: None,
+                });
+            }
         }
         Message::CreateNote => {
             if let Some(vault) = app.vault.clone() {
@@ -1506,12 +1625,25 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
     if current.is_none() {
         outline_col =
             outline_col.push(text("Open a note to see its outline").size(13).color(TEXT_MUTED));
-    } else if app.current_headings.is_empty() {
+    } else if app.current_heading_infos.is_empty() {
         outline_col = outline_col.push(text("No headings").size(13).color(TEXT_MUTED));
     } else {
-        for heading in &app.current_headings {
-            // Click-to-jump is a no-op in MVP (headings carry no line numbers).
-            outline_col = outline_col.push(text(format!("- {heading}")).size(13).color(TEXT_PRIMARY));
+        for info in &app.current_heading_infos {
+            // Indent by ATX level: (level-1)*8px on top of the base
+            // horizontal padding, via the button's padding.
+            let indent = SPACE_8 * f32::from(info.level.saturating_sub(1));
+            outline_col = outline_col.push(
+                button(
+                    text(format!("- {}", info.title))
+                        .size(13)
+                        .color(TEXT_PRIMARY)
+                        .width(Fill),
+                )
+                .width(Fill)
+                .style(theme::nav_button_style(false))
+                .padding([SPACE_4, SPACE_8 + indent])
+                .on_press(Message::JumpToHeading(info.line_no)),
+            );
         }
     }
 
@@ -1572,10 +1704,7 @@ fn status_bar(app: &App) -> Element<'_, Message> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        apply_template_vars, hms_from_secs, preview_link_action, ymd_from_days, PreviewLinkAction,
-    };
-
+    use super::*;
     #[test]
     fn ymd_from_days_known_dates() {
         // (days since 1970-01-01, (year, month, day))
@@ -1716,6 +1845,60 @@ mod tests {
         assert_eq!(
             preview_link_action(None, ""),
             PreviewLinkAction::Unresolved(String::new())
+        );
+    }
+    #[test]
+    fn ancestor_paths_root_file_is_empty() {
+        assert_eq!(ancestor_paths("Welcome.md"), Vec::<String>::new());
+        assert!(ancestor_paths("").is_empty());
+    }
+
+    #[test]
+    fn ancestor_paths_nested_file() {
+        assert_eq!(
+            ancestor_paths("a/b/c.md"),
+            vec!["a".to_string(), "a/b".to_string()]
+        );
+    }
+
+    #[test]
+    fn ancestor_paths_deep_file() {
+        assert_eq!(
+            ancestor_paths("Paper Notes/2026/deep/note.md"),
+            vec![
+                "Paper Notes".to_string(),
+                "Paper Notes/2026".to_string(),
+                "Paper Notes/2026/deep".to_string(),
+            ]
+        );
+        // One folder deep.
+        assert_eq!(ancestor_paths("folder/note.md"), vec!["folder".to_string()]);
+    }
+
+    #[test]
+    fn fallback_heading_infos_recovers_positions_in_order() {
+        let text = "# Title\nbody\n## Section One ##\n### Sub\n";
+        let headings = vec![
+            "Title".to_string(),
+            "Section One".to_string(),
+            "Sub".to_string(),
+        ];
+        assert_eq!(
+            fallback_heading_infos(text, &headings),
+            vec![
+                HeadingInfo { title: "Title".to_string(), line_no: 1, level: 1 },
+                HeadingInfo { title: "Section One".to_string(), line_no: 3, level: 2 },
+                HeadingInfo { title: "Sub".to_string(), line_no: 4, level: 3 },
+            ]
+        );
+    }
+
+    #[test]
+    fn fallback_heading_infos_unmatched_title_does_not_panic() {
+        let infos = fallback_heading_infos("no headings here\n", &["Ghost".to_string()]);
+        assert_eq!(
+            infos,
+            vec![HeadingInfo { title: "Ghost".to_string(), line_no: 1, level: 1 }]
         );
     }
 }
