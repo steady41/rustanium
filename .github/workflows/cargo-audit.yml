@@ -1,0 +1,48 @@
+# DRAFT — not yet in the repo. Maintainer/integrator: after review, copy to
+# .github/workflows/cargo-audit.yml. Rollout expectations: see
+# CARGO_AUDIT_PLAN.md next to this draft (not copied to the repo by default).
+#
+# Justification for the action choice: rustsec/audit-check is RustSec's own
+# maintained action, pinned here to v2.0.0, and reports advisories as job
+# annotations/summary without a slow `cargo install cargo-audit` build step.
+name: cargo-audit
+
+# Mirrors the main CI workflow's push trigger (.github/workflows/ci.yml:
+# `on: [push, pull_request]`). Main CI has NO paths-ignore docs rule today
+# (verified in ci.yml at draft time), so none is added here; if a
+# paths-ignore is ever added to ci.yml, mirror it in this file in the
+# same PR. Weekly schedule + manual dispatch catch advisories published
+# after the last push.
+on:
+  push:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  workflow_dispatch:
+
+# Least privilege: this workflow only reads the repo (Cargo.lock + sources).
+permissions:
+  contents: read
+
+# Same concurrency pattern as ci.yml: cancel superseded runs on a ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Token is read-only and never pushed with; do not persist it in
+          # the local git config (SECURITY.md section 2, finding 3).
+          persist-credentials: false
+
+      # Reads the committed Cargo.lock at the repo root by default and
+      # checks it against the RustSec advisory database. Fails the job
+      # when known advisories affect locked dependencies — by design; see
+      # CARGO_AUDIT_PLAN.md in the draft bundle before acting on a red run.
+      - name: Run cargo audit (RustSec)
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
