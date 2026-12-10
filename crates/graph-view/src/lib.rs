@@ -509,12 +509,14 @@ mod tests {
     }
 
     #[test]
-    fn local_graph_depth1_excludes_leaf_leaf_depth2_includes() {
+    fn local_graph_depth1_leaf_leaf_depth2_includes() {
         // hub 0 - leaves 1,2 - chain 2-3; leaf-leaf edge 1-2 present.
+        // Induced subgraph: at depth 1 both leaves are included, so the
+        // leaf-leaf edge between them is included too.
         let d = data(4, &[(0, 1), (0, 2), (1, 2), (2, 3)]);
         let g1 = local_graph(&d, 0).expect("depth1");
         assert_eq!(ids_of(&g1), ["n0", "n1", "n2"]);
-        assert_eq!(g1.edges, vec![(0, 1), (0, 2)]); // no leaf-leaf (1,2)
+        assert_eq!(g1.edges, vec![(0, 1), (0, 2), (1, 2)]);
         let g2 = local_graph_depth(&d, 0, 2).expect("depth2");
         assert_eq!(ids_of(&g2), ["n0", "n1", "n2", "n3"]);
         assert_eq!(g2.edges, vec![(0, 1), (0, 2), (1, 2), (2, 3)]);
