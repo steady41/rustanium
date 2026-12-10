@@ -113,6 +113,7 @@ pub struct App {
     pub search_focused: bool,
     pub palette: PaletteState,
     pub search_results: Vec<String>,
+    pub tag_filter: Option<String>,
     pub recent: RecentNotes,
     // Center pane mode + graph.
     pub center: CenterMode,
@@ -209,6 +210,7 @@ pub fn new() -> App {
         search_focused: false,
         palette: PaletteState::new(),
         search_results: Vec::new(),
+        tag_filter: None,
         recent: RecentNotes::new(),
         center: CenterMode::Editor,
         graph_data: None,
@@ -374,14 +376,25 @@ fn open_note(app: &mut App, id: &str) -> bool {
 fn clear_search(app: &mut App) {
     app.search_query.clear();
     app.search_focused = false;
+    app.tag_filter = None;
     rebuild_search(app);
 }
 
-/// Recompute dropdown rows: recency-ordered for an empty query,
+/// Recompute dropdown rows: exact tag IDs when a tag filter is
+/// active (gap-analysis fix: never route tag clicks through the
+/// title-only fuzzy ranker), recency-ordered for an empty query,
 /// fuzzy-ranked (switcher::rank, max 8) otherwise.
 fn rebuild_search(app: &mut App) {
     let mut ids: Vec<String> = Vec::new();
-    if app.search_query.trim().is_empty() {
+    if let Some(tag) = app.tag_filter.clone() {
+        ids = app
+            .index
+            .all_tags()
+            .into_iter()
+            .find(|(t, _)| *t == tag)
+            .map(|(_, note_ids)| note_ids)
+            .unwrap_or_default();
+    } else if app.search_query.trim().is_empty() {
         let mut seen: HashSet<String> = HashSet::new();
         for id in app.recent.list() {
             if app.files.contains(&id) && seen.insert(id.clone()) {
@@ -476,6 +489,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             task = iced::widget::operation::focus(SEARCH_ID);
         }
         Message::SearchChanged(query) => {
+            app.tag_filter = None;
             app.search_query = query;
             app.search_focused = true;
             rebuild_search(app);
@@ -493,14 +507,43 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::OpenSearchSelected => {
-            let picked = app
-                .search_results
-                .get(app.palette.selected())
-                .cloned()
-                .or_else(|| app.search_results.first().cloned());
-            if let Some(id) = picked {
-                if open_note(app, &id) {
-                    clear_search(app);
+            if app.search_results.is_empty() && !app.search_query.trim().is_empty() {
+                // Create-on-unmatched (gap analysis): sanitize the
+                // query into a fresh note name and create it.
+                let mut name: String = app
+                    .search_query
+                    .chars()
+                    .filter(|c| *c != '/' && *c != '\\' && !c.is_control())
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    name = "Untitled".to_string();
+                }
+                if !name.to_lowercase().ends_with(".md") {
+                    name.push_str(".md");
+                }
+                if let Some(vault) = app.vault.clone() {
+                    match vault.create_unique(&name) {
+                        Ok(id) => {
+                            reindex(app);
+                            if open_note(app, &id) {
+                                clear_search(app);
+                            }
+                        }
+                        Err(e) => app.status = format!("create failed: {e}"),
+                    }
+                }
+            } else {
+                let picked = app
+                    .search_results
+                    .get(app.palette.selected())
+                    .cloned()
+                    .or_else(|| app.search_results.first().cloned());
+                if let Some(id) = picked {
+                    if open_note(app, &id) {
+                        clear_search(app);
+                    }
                 }
             }
         }
@@ -520,6 +563,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::OpenTag(tag) => {
+            app.tag_filter = Some(tag.clone());
             app.search_query = tag;
             app.search_focused = true;
             rebuild_search(app);
