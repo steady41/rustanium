@@ -1256,7 +1256,7 @@ pub fn find_unlinked_mentions(
 /// Whether `text` mentions the target outside frontmatter, fenced code
 /// and inline code (see [`find_unlinked_mentions`] for the full rules).
 fn text_mentions_target(text: &str, path_lower: Option<&str>, stem_lower: &str) -> bool {
-    let (_tags, body) = split_frontmatter(text);
+    let (_tags, _aliases, body, _offset) = split_frontmatter(text);
     let mut in_fence = false;
     for line in body.lines() {
         let trimmed = line.trim_start();
