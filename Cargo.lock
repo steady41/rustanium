@@ -79,7 +79,12 @@ dependencies = [
 name = "app"
 version = "0.1.0"
 dependencies = [
+ "editor-preview",
+ "graph-view",
  "iced",
+ "markdown-index",
+ "switcher",
+ "vault-core",
 ]
 
 [[package]]
