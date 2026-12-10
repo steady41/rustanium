@@ -25,6 +25,7 @@ use switcher::{rank, Candidate, PaletteState, RecentNotes};
 use vault_core::{Vault, VaultEvent};
 
 mod graph_adapter;
+pub mod logging;
 
 // Tokens include the reserved light palette, unused until a theme toggle lands.
 #[allow(dead_code)]
@@ -169,6 +170,7 @@ pub fn new() -> App {
     let vault_path = resolve_vault_path();
     let mut seed_error: Option<String> = None;
     if let Err(e) = seed_vault(&vault_path) {
+        logging::log_line(&format!("vault setup failed vault={}: {e}", path_tail(&vault_path)));
         seed_error = Some(format!("vault setup failed: {e}"));
     }
 
@@ -178,17 +180,30 @@ pub fn new() -> App {
     let mut vault_error: Option<String> = None;
     match Vault::open(&vault_path) {
         Ok(v) => {
+            logging::log_line(&format!("vault opened {}", path_tail(&vault_path)));
             let (tx, rx) = mpsc::channel();
             match vault_core::watch(v.clone(), tx) {
                 Ok(w) => {
                     watcher = Some(Box::new(w) as Box<dyn std::any::Any + Send>);
                     vault_rx = Some(rx);
                 }
-                Err(e) => vault_error = Some(format!("file watching failed: {e}")),
+                Err(e) => {
+                    logging::log_line(&format!(
+                        "file watching failed vault={}: {e}",
+                        path_tail(&vault_path)
+                    ));
+                    vault_error = Some(format!("file watching failed: {e}"));
+                }
             }
             vault = Some(v);
         }
-        Err(e) => vault_error = Some(format!("could not open vault: {e}")),
+        Err(e) => {
+            logging::log_line(&format!(
+                "vault open failed vault={}: {e}",
+                path_tail(&vault_path)
+            ));
+            vault_error = Some(format!("could not open vault: {e}"));
+        }
     }
 
     let (panes, _first_pane) = pane_grid::State::new(());
@@ -301,8 +316,18 @@ fn reindex(app: &mut App) {
             }
             app.graph_dirty = true;
         }
-        Err(e) => app.status = format!("scan failed: {e}"),
+        Err(e) => {
+            logging::log_line(&format!("reindex scan failed: {e}"));
+            app.status = format!("scan failed: {e}");
+        }
     }
+}
+
+/// Last path component only, for logging (never log full vault paths).
+fn path_tail(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<unnamed>".to_string())
 }
 
 fn file_label(id: &str) -> String {
@@ -348,6 +373,7 @@ fn save_current(app: &mut App) -> bool {
             true
         }
         Err(e) => {
+            logging::log_line(&format!("autosave save failed id={id}: {e}"));
             app.status = format!("save failed: {e}");
             false
         }
@@ -622,7 +648,10 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         rebuild_search(app);
                         app.status = format!("renamed {old} -> {new_id}");
                     }
-                    Err(e) => app.status = format!("rename failed: {e}"),
+                    Err(e) => {
+                        logging::log_line(&format!("rename failed id={old}: {e}"));
+                        app.status = format!("rename failed: {e}");
+                    }
                 }
             }
         }
@@ -641,7 +670,10 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         rebuild_search(app);
                         app.status = format!("deleted {id}");
                     }
-                    Err(e) => app.status = format!("delete failed: {e}"),
+                    Err(e) => {
+                        logging::log_line(&format!("delete failed id={id}: {e}"));
+                        app.status = format!("delete failed: {e}");
+                    }
                 }
             }
         }
@@ -686,10 +718,23 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::PollVault => {
             let mut drained = 0usize;
+            let mut watcher_dead = false;
             if let Some(rx) = &app.vault_rx {
-                while rx.try_recv().is_ok() {
-                    drained += 1;
+                loop {
+                    match rx.try_recv() {
+                        Ok(_) => drained += 1,
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            watcher_dead = true;
+                            break;
+                        }
+                    }
                 }
+            }
+            if watcher_dead {
+                // Log once, then stop polling a dead watcher every tick.
+                logging::log_line("watcher disconnected (vault events stopped)");
+                app.vault_rx = None;
             }
             if drained > 0 {
                 reindex(app);
