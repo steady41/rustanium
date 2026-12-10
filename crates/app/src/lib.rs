@@ -27,7 +27,7 @@ use iced::keyboard::{
 use iced::widget::{button, column, container, mouse_area, pane_grid, row, scrollable, stack, text, text_editor, text_input};
 use iced::{Alignment, Color, Element, Fill, Point, Size, Subscription, Task, Theme};
 use markdown_index::{parse_note, HeadingInfo, Index, NoteId, ParsedNote, VaultStats};
-use switcher::{rank, Candidate, PaletteState, RecentNotes};
+use switcher::{rank, search_contents, Candidate, PaletteState, RecentNotes, SearchHit};
 use vault_core::{Vault, VaultEvent};
 
 mod graph_adapter;
@@ -50,6 +50,16 @@ const GOTO_ID: iced::widget::Id = iced::widget::Id::new("rustanium-goto");
 const GRAPH_MIN_SCALE: f32 = 0.05;
 const GRAPH_MAX_SCALE: f32 = 8.0;
 const SEARCH_MAX_RESULTS: usize = 8;
+const SEARCH_HIT_MAX_RESULTS: usize = 8;
+/// Note texts longer than this are still parsed/indexed for links and
+/// tags, but their text is not retained for content search (memory bound;
+/// oversized notes are simply absent from `search_contents` results).
+const MAX_TEXT_BYTES: usize = 512 * 1024;
+/// Max unresolved-link rows stored for the inspector dashboard
+/// (the true total is counted separately for the "+N more" row).
+const UNRESOLVED_CAP: usize = 200;
+/// Max unresolved rows actually rendered in the inspector.
+const UNRESOLVED_DISPLAY_CAP: usize = 20;
 
 /// Every keyboard binding handled in `subscription()`/`update()`,
 /// sorted by key (integrity-test asserted). Ctrl+N / Ctrl+G are
@@ -206,6 +216,10 @@ pub enum CenterMode {
 pub struct App {
     pub show_left: bool,
     pub show_right: bool,
+    /// Zen/focus mode (session-only; no persistence in this patch):
+    /// hides topbar, both sidebars and the status bar. Panel flags
+    /// above are preserved underneath and restored on exit.
+    pub zen: bool,
     pub show_shortcuts: bool,
     pub panes: pane_grid::State<()>,
     // Vault + index.
@@ -218,6 +232,18 @@ pub struct App {
     pub watcher: Option<Box<dyn std::any::Any + Send>>,
     pub files: Vec<String>,
     pub index: Index,
+    /// Full texts retained from the last reindex for content search,
+    /// `(note_id, text)` pairs in scan order. Ids are `String` here as
+    /// everywhere in this app (`markdown_index::NoteId` is a `String`
+    /// alias, and `switcher::search_contents` takes `(String, String)`).
+    /// Texts over `MAX_TEXT_BYTES` are skipped (still parsed/indexed).
+    pub note_texts: Vec<(String, String)>,
+    /// Vault-wide unresolved links (source note, raw target),
+    /// capped at UNRESOLVED_CAP rows; recomputed in `reindex`.
+    pub unresolved_links: Vec<(NoteId, String)>,
+    /// True vault-wide unresolved count (may exceed the stored
+    /// rows); drives the inspector header and "+N more" row.
+    pub unresolved_total: usize,
     // Sidebar TAGS section: (tag, note count) rows in `index.all_tags()`
     // order (sorted by lowercased tag), rebuilt in `reindex` from the
     // freshly built index (same funnel as the index itself; this copy
@@ -275,7 +301,7 @@ pub struct App {
     pub goto_open: bool,
     pub goto_query: String,
     pub palette: PaletteState,
-    pub search_results: Vec<String>,
+    pub search_results: Vec<DropdownItem>,
     pub tag_filter: Option<String>,
     pub recent: RecentNotes,
     // Center pane mode + graph.
@@ -303,6 +329,7 @@ pub struct App {
 pub enum Message {
     ToggleLeft,
     ToggleRight,
+    ToggleZen,
     TogglePreview,
     ShowEditor,
     ShowGraph,
@@ -425,6 +452,7 @@ pub fn new() -> App {
     let mut app = App {
         show_left: true,
         show_right: true,
+        zen: false,
         show_shortcuts: false,
         panes,
         vault,
@@ -433,6 +461,9 @@ pub fn new() -> App {
         watcher,
         files: Vec::new(),
         index: Index::default(),
+        note_texts: Vec::new(),
+        unresolved_links: Vec::new(),
+        unresolved_total: 0,
         vault_stats: None,
         all_tags_list: Vec::new(),
         tags_expanded: false,
@@ -786,6 +817,9 @@ fn reindex(app: &mut App) {
             // set is kept, mirroring `app.files` retention above.
             app.daily_dates = app.files.iter().filter_map(|id| daily_date_of(id)).collect();
             app.index = Index::default();
+            // Retained texts for content search, rebuilt wholesale below
+            // in scan order (see note_texts field doc).
+            let mut texts: Vec<(String, String)> = Vec::new();
             let mut seen: HashSet<&str> = HashSet::with_capacity(infos.len());
             for info in &infos {
                 seen.insert(info.id.as_str());
@@ -803,6 +837,17 @@ fn reindex(app: &mut App) {
                     })
                     .unwrap_or(false);
                 if hit {
+                    // Content-search retention (perf-cache port): a
+                    // cache hit skips parsing, but note_texts must still
+                    // cover every scanned note, so load the text here
+                    // for retention only (parse remains skipped).
+                    // Oversized texts are parsed/indexed as before but
+                    // not retained (see MAX_TEXT_BYTES).
+                    if let Ok(text) = vault.load(&info.id) {
+                        if text.len() <= MAX_TEXT_BYTES {
+                            texts.push((info.id.clone(), text));
+                        }
+                    }
                     if let Some((_, _, parsed)) = app.parsed_cache.get(&info.id) {
                         let parsed = parsed.clone();
                         app.index.upsert(&info.id, &parsed);
@@ -812,6 +857,11 @@ fn reindex(app: &mut App) {
                 match vault.load(&info.id) {
                     Ok(text) => {
                         let parsed = parse_note(&text);
+                        // Retain for content search unless oversized
+                        // (parse/index above always uses the full text).
+                        if text.len() <= MAX_TEXT_BYTES {
+                            texts.push((info.id.clone(), text));
+                        }
                         app.parsed_cache
                             .insert(info.id.clone(), (info.modified, len, parsed.clone()));
                         app.index.upsert(&info.id, &parsed);
@@ -827,10 +877,19 @@ fn reindex(app: &mut App) {
             }
             // Prune entries for notes no longer scanned.
             app.parsed_cache.retain(|id, _| seen.contains(id.as_str()));
+            app.note_texts = texts;
             // Stats once per reindex, right after the index rebuild —
             // never in view()/per frame (`stats()` re-resolves every
             // link; see the `vault_stats` field doc).
             app.vault_stats = Some(app.index.stats());
+            // Vault-wide unresolved dashboard, recomputed here (the
+            // same funnel that rebuilds index-derived state) so it
+            // is never computed per frame. Cost: one unresolved()
+            // pass over every note at reindex time (see helper).
+            let (rows, total) =
+                collect_unresolved(&app.index, &app.files, UNRESOLVED_CAP);
+            app.unresolved_links = rows;
+            app.unresolved_total = total;
             // Sidebar TAGS rows derive from the index just built above
             // (reindex is the single scan funnel for index-derived
             // state). O(tags) mapping to counts; order is all_tags'
@@ -849,6 +908,36 @@ fn reindex(app: &mut App) {
             app.status = format!("scan failed: {e}");
         }
     }
+}
+
+/// Aggregate every unresolved link in the vault in one pass:
+/// iterate `note_ids` in the given order (callers pass the sorted
+/// scan ids), and for each note append `(note, target)` for every
+/// target of `index.unresolved(note)` in its returned order
+/// (first-appearance, de-duplicated within that note by the index
+/// API). Returns `(rows, total)` where `rows` holds at most `cap`
+/// entries and `total` is the exact uncapped count — one pass, so
+/// the header/"more" math never re-runs resolution. There is NO
+/// de-duplication across notes: the same missing target linked
+/// from three notes yields three rows (each is a distinct fix
+/// site). Cost is O(notes × links × resolution) — acceptable at
+/// reindex time only; never call this per frame.
+fn collect_unresolved(
+    index: &Index,
+    note_ids: &[NoteId],
+    cap: usize,
+) -> (Vec<(NoteId, String)>, usize) {
+    let mut rows: Vec<(NoteId, String)> = Vec::new();
+    let mut total: usize = 0;
+    for id in note_ids {
+        for target in index.unresolved(id) {
+            total += 1;
+            if rows.len() < cap {
+                rows.push((id.clone(), target));
+            }
+        }
+    }
+    (rows, total)
 }
 
 /// Last path component only, for logging (never log full vault paths).
@@ -1287,6 +1376,189 @@ fn editor_available_size(app: &App) -> Option<(f32, f32)> {
     }
     Some((width.max(0.0), (size.height - 72.0).max(0.0)))
 }
+
+// ---------------------------------------------------------------------------
+// List continuation (Enter auto-bullet) — pure helpers
+// ---------------------------------------------------------------------------
+
+/// Parsed list marker at the start of a line.
+struct ListInfo {
+    /// Bytes of leading spaces/tabs.
+    indent_len: usize,
+    /// Byte index just past the marker token (bullet / `N.` / `N)` /
+    /// `- [ ]`), excluding any spaces after it.
+    marker_end: usize,
+    /// Byte index where item content starts (past marker and its spaces).
+    content_start: usize,
+    /// Prefix for the next item: indent + marker + one space
+    /// (tasks always unchecked).
+    next_prefix: String,
+}
+
+/// Parse a list marker (bullet `-`/`*`/`+`, ordered `N.`/`N)`, optional task
+/// checkbox) at the start of `line`. The marker must be followed by a
+/// space/tab or end-of-line (`"-foo"`, `"1.x"` are not lists). Numbers that
+/// overflow `u64` are not lists. Returns None for non-list lines.
+fn parse_list_line(line: &str) -> Option<ListInfo> {
+    let indent_len = line
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    let indent = &line[..indent_len];
+    let rest = &line[indent_len..];
+    if rest.is_empty() {
+        return None;
+    }
+
+    let after_spaces = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
+
+    // Bullet markers, optionally with a task checkbox.
+    let bullet = rest.as_bytes()[0];
+    if matches!(bullet, b'-' | b'*' | b'+') {
+        let marker = bullet as char;
+        let after_bullet = &rest[1..];
+        if !after_bullet.is_empty() && !after_bullet.starts_with([' ', '\t']) {
+            return None;
+        }
+        let spaces = after_spaces(after_bullet);
+        let after_marker_spaces = &after_bullet[spaces..];
+        let is_task = ["[ ]", "[x]", "[X]"].iter().any(|tok| {
+            after_marker_spaces.starts_with(tok)
+                && (after_marker_spaces.len() == 3
+                    || after_marker_spaces[3..].starts_with([' ', '\t']))
+        });
+        if is_task {
+            let marker_end = indent_len + 1 + spaces + 3;
+            let content_start = marker_end + after_spaces(&line[marker_end..]);
+            return Some(ListInfo {
+                indent_len,
+                marker_end,
+                content_start,
+                next_prefix: format!("{indent}{marker} [ ] "),
+            });
+        }
+        return Some(ListInfo {
+            indent_len,
+            marker_end: indent_len + 1,
+            content_start: indent_len + 1 + spaces,
+            next_prefix: format!("{indent}{marker} "),
+        });
+    }
+
+    // Ordered markers: digits, then '.' or ')'.
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let delim = *rest.as_bytes().get(digits)?;
+    if delim != b'.' && delim != b')' {
+        return None;
+    }
+    let after_delim = &rest[digits + 1..];
+    if !after_delim.is_empty() && !after_delim.starts_with([' ', '\t']) {
+        return None;
+    }
+    let number: u64 = rest[..digits].parse().ok()?;
+    let next = number.checked_add(1)?;
+    Some(ListInfo {
+        indent_len,
+        marker_end: indent_len + digits + 1,
+        content_start: indent_len + digits + 1 + after_spaces(after_delim),
+        next_prefix: format!("{indent}{next}{} ", delim as char),
+    })
+}
+
+/// Prefix for the next line when Enter ends the given list line: indent and
+/// marker preserved, numbers incremented, tasks always unchecked
+/// (`"- [x] done"` -> `"- [ ] "`). Parse-level only: an empty item
+/// (`"-"`, `"- [ ]"`) still yields a prefix here; the empty-item exit
+/// decision is `empty_list_item` / `should_continue`. None for non-lists.
+fn continuation_prefix(line: &str) -> Option<String> {
+    parse_list_line(line).map(|info| info.next_prefix)
+}
+
+/// If `line` is an empty list item (only indent + marker + optional spaces),
+/// returns `(indent_len, marker_end_byte)` — the byte range of the marker
+/// token to delete when Enter exits the list.
+fn empty_list_item(line: &str) -> Option<(usize, usize)> {
+    let info = parse_list_line(line)?;
+    if line[info.content_start..].trim().is_empty() {
+        Some((info.indent_len, info.marker_end))
+    } else {
+        None
+    }
+}
+
+/// Should Enter at byte column `col_byte` of `line` continue the list?
+/// True (returns the next-line prefix) only when the cursor is at the end
+/// of the line's content (`col_byte >= line.trim_end().len()`, so trailing
+/// whitespace after the cursor is allowed), the line is a non-empty list
+/// item, and `col_byte` is a valid char boundary within the line. Mid-line
+/// Enter and empty items return None (plain newline / list exit instead).
+fn should_continue(line: &str, col_byte: usize) -> Option<String> {
+    if col_byte > line.len() || !line.is_char_boundary(col_byte) {
+        return None;
+    }
+    if empty_list_item(line).is_some() {
+        return None;
+    }
+    if col_byte < line.trim_end().len() {
+        return None;
+    }
+    continuation_prefix(line)
+}
+
+/// True when the editor action is the Enter key
+/// (`Action::Edit(Edit::Enter)` — what iced's text_editor publishes for
+/// Enter; see LIST_PLAN.md research evidence).
+fn is_enter_action(action: &text_editor::Action) -> bool {
+    matches!(action, text_editor::Action::Edit(text_editor::Edit::Enter))
+}
+
+/// `(line_no, col_byte, line_text)` of the editor cursor, if there is no
+/// active selection (substitution only applies to caret Enter).
+fn cursor_line(app: &App) -> Option<(usize, usize, String)> {
+    let cursor = app.content.cursor();
+    if cursor.selection.is_some() {
+        return None;
+    }
+    let line = app.content.line(cursor.position.line)?.text.into_owned();
+    Some((cursor.position.line, cursor.position.column, line))
+}
+
+/// Substitute action for Enter-at-end-of-list-item: a single Paste of
+/// `"\n" + prefix` (one undo step), or None to fall through to the plain
+/// action. Gated on Editor mode and no selection, mirroring the editor
+/// edit path.
+fn enter_continuation_action(
+    app: &App,
+    action: &text_editor::Action,
+) -> Option<text_editor::Action> {
+    if app.center != CenterMode::Editor || !is_enter_action(action) {
+        return None;
+    }
+    let (_, col, line) = cursor_line(app)?;
+    let prefix = should_continue(&line, col)?;
+    Some(text_editor::Action::Edit(text_editor::Edit::Paste(
+        Arc::new(format!("\n{prefix}")),
+    )))
+}
+
+/// If Enter was pressed on an empty list item (cursor at/after the marker),
+/// the `(line_no, indent_len, marker_end)` range whose deletion exits the
+/// list. None otherwise.
+fn empty_item_exit(app: &App, action: &text_editor::Action) -> Option<(usize, usize, usize)> {
+    if app.center != CenterMode::Editor || !is_enter_action(action) {
+        return None;
+    }
+    let (line_no, col, line) = cursor_line(app)?;
+    let (indent_len, marker_end) = empty_list_item(&line)?;
+    if col < marker_end {
+        return None;
+    }
+    Some((line_no, indent_len, marker_end))
+}
+
 
 // ---------------------------------------------------------------------------
 // Editor helpers
@@ -1778,14 +2050,65 @@ fn open_or_create_daily(app: &mut App, date_id: &str) {
     }
 }
 
+/// One row in the search dropdown: a title/recency/tag note row, or a
+/// content-search hit row (snippet + line number).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropdownItem {
+    Note(String),
+    Hit(SearchHit),
+}
+
+/// Merge title-ranked note ids with content hits into dropdown rows.
+///
+/// Semantics (chosen for wave-3 candidate 1):
+/// - Title rows come first, in their given (rank/recency/tag) order,
+///   capped at `title_cap`.
+/// - Hit rows follow, in `search_contents` order, capped at `hit_cap`.
+/// - A hit is KEPT even when its note is already among the title rows:
+///   the snippet shows *why* the note matched in its text, which a title
+///   row cannot. The caps keep the combined list bounded regardless.
+/// - Within hits, exact duplicates by `(id, line_no)` are dropped after
+///   the first occurrence (first snippet wins); different lines of the
+///   same note are separate rows.
+pub fn merge_results(
+    title_ids: Vec<String>,
+    hits: Vec<SearchHit>,
+    title_cap: usize,
+    hit_cap: usize,
+) -> Vec<DropdownItem> {
+    let mut out: Vec<DropdownItem> = title_ids
+        .into_iter()
+        .take(title_cap)
+        .map(DropdownItem::Note)
+        .collect();
+    let mut seen: HashSet<(String, usize)> = HashSet::new();
+    let mut hits_kept = 0usize;
+    for hit in hits {
+        if hits_kept >= hit_cap {
+            break;
+        }
+        if !seen.insert((hit.id.clone(), hit.line_no)) {
+            continue;
+        }
+        out.push(DropdownItem::Hit(hit));
+        hits_kept += 1;
+    }
+    out
+}
+
 /// Recompute dropdown rows: exact tag IDs when a tag filter is
 /// active (gap-analysis fix: never route tag clicks through the
 /// title-only fuzzy ranker), recency-ordered for an empty query,
-/// fuzzy-ranked (switcher::rank, max 8) otherwise.
+/// fuzzy-ranked (switcher::rank, max 8) otherwise. In the ranked
+/// branch only, content hits (`switcher::search_contents` over the
+/// retained `note_texts`) are appended after the title rows via
+/// `merge_results`; tag mode stays exact-IDs-only and the empty-query
+/// recency order is unchanged (no hits in either).
 fn rebuild_search(app: &mut App) {
-    let mut ids: Vec<String> = Vec::new();
+    let mut title_ids: Vec<String> = Vec::new();
+    let mut hits: Vec<SearchHit> = Vec::new();
     if let Some(tag) = app.tag_filter.clone() {
-        ids = app
+        title_ids = app
             .index
             .all_tags()
             .into_iter()
@@ -1796,12 +2119,12 @@ fn rebuild_search(app: &mut App) {
         let mut seen: HashSet<String> = HashSet::new();
         for id in app.recent.list() {
             if app.files.contains(&id) && seen.insert(id.clone()) {
-                ids.push(id);
+                title_ids.push(id);
             }
         }
         for id in &app.files {
             if seen.insert(id.clone()) {
-                ids.push(id.clone());
+                title_ids.push(id.clone());
             }
         }
     } else {
@@ -1815,13 +2138,18 @@ fn rebuild_search(app: &mut App) {
             })
             .collect();
         for scored in rank(&app.search_query, &candidates) {
-            ids.push(scored.item.id);
+            title_ids.push(scored.item.id);
         }
+        hits = search_contents(&app.search_query, &app.note_texts);
     }
-    ids.truncate(SEARCH_MAX_RESULTS);
-    let count = ids.len();
+    app.search_results = merge_results(
+        title_ids,
+        hits,
+        SEARCH_MAX_RESULTS,
+        SEARCH_HIT_MAX_RESULTS,
+    );
+    let count = app.search_results.len();
     app.palette.set_query(app.search_query.clone(), count);
-    app.search_results = ids;
 }
 
 fn build_graph(app: &mut App) {
@@ -1927,6 +2255,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::ToggleShortcuts => app.show_shortcuts = !app.show_shortcuts,
         Message::ToggleLeft => app.show_left = !app.show_left,
+        Message::ToggleZen => app.zen = !app.zen,
         Message::ToggleRight => app.show_right = !app.show_right,
         Message::TogglePreview => {
             app.center = match app.center {
@@ -2027,12 +2356,18 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                     }
                 }
             } else {
-                let picked = app
+                // TODO(line-jump): Hit rows open the note only; jumping
+                // to hit.line_no needs an editor scroll/selection API
+                // that is not wired yet.
+                let picked_id = app
                     .search_results
                     .get(app.palette.selected())
-                    .cloned()
-                    .or_else(|| app.search_results.first().cloned());
-                if let Some(id) = picked {
+                    .or_else(|| app.search_results.first())
+                    .map(|item| match item {
+                        DropdownItem::Note(id) => id.clone(),
+                        DropdownItem::Hit(hit) => hit.id.clone(),
+                    });
+                if let Some(id) = picked_id {
                     if open_note(app, &id) {
                         clear_search(app);
                     }
@@ -2042,12 +2377,16 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ClearSearch => {
             // Escape precedence (subscription maps Escape here
             // unconditionally; gating lives in update): shortcuts
-            // overlay (prelude above) > goto bar > context menu >
-            // search. (A future find bar slots goto > find >
-            // context > search; zen after all of those.)
+            // overlay (prelude above) > goto bar > zen (only when the
+            // quick search is NOT active) > context menu > search.
+            // (A future find/replace bar slots goto > replace > find >
+            // zen > context > search.)
+            let search_active = app.search_focused && !app.search_query.is_empty();
             if app.goto_open {
                 app.goto_open = false;
                 task = iced::widget::operation::focus(EDITOR_ID);
+            } else if app.zen && !search_active {
+                app.zen = false;
             } else if app.context_menu.is_some() {
                 app.context_menu = None;
             } else if app.search_focused || !app.search_query.is_empty() {
@@ -2244,7 +2583,33 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             // with nothing to save (which would block every switch).
             if app.current_id.is_some() {
                 let before = app.content.text();
-                app.content.perform(action);
+                // List continuation intercepts Enter BEFORE perform (the
+                // app applies actions itself, so substitution is clean):
+                // empty item -> exit list (select marker range, Paste(""));
+                // end of list item -> single Paste("\n" + prefix);
+                // anything else -> the action as-is. All three flow through
+                // the same dirty/last_edit marking below. Undo: each path
+                // is one undoable edit (selection moves are not edits).
+                if let Some((line_no, indent_len, marker_end)) = empty_item_exit(app, &action) {
+                    app.content.move_to(text_editor::Cursor {
+                        position: text_editor::Position {
+                            line: line_no,
+                            column: indent_len,
+                        },
+                        selection: Some(text_editor::Position {
+                            line: line_no,
+                            column: marker_end,
+                        }),
+                    });
+                    app.content
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                            Arc::new(String::new()),
+                        )));
+                } else if let Some(sub) = enter_continuation_action(app, &action) {
+                    app.content.perform(sub);
+                } else {
+                    app.content.perform(action);
+                }
                 let after = app.content.text();
                 if before != after {
                     app.dirty = true;
@@ -2565,7 +2930,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
 /// Ctrl+Shift+D open-or-create today's daily note (our binding; Obsidian
 /// leaves its daily-note hotkey unbound by default),
 /// Ctrl+= / Ctrl+- / Ctrl+0 editor zoom (also numpad forms via the
-/// physical key code; mapping in `zoom_action_for`).
+/// physical key code; mapping in `zoom_action_for`),
+/// Ctrl+Shift+. zen toggle (ported binding — Ctrl+. is link-at-cursor;
+/// see the porting note in `subscription`).
 /// Also tracks window resizes (context-menu clamping) from startup.
 /// PollVault every 500ms while a vault is open; AutosaveTick every
 /// 200ms while dirty; graph Tick every 16ms only while the graph is
@@ -2641,6 +3008,13 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                         if c == "." && !modifiers.shift() {
                             return Some(Message::OpenLinkAtCursor);
                         }
+                        // Ctrl+Shift+. toggles zen (see porting note at
+                        // the top of the Ctrl block): shifted period is
+                        // ">" logically on US layouts, "."+Shift as the
+                        // unmodified key — accept both spellings.
+                        if (c == ">" || c == ".") && modifiers.shift() {
+                            return Some(Message::ToggleZen);
+                        }
                     }
                     // Physical-period fallback (layouts where the period
                     // key yields a different character). The original
@@ -2651,6 +3025,13 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                     if let Physical::Code(Code::Period) = physical_key {
                         if !modifiers.shift() {
                             return Some(Message::OpenLinkAtCursor);
+                        }
+                    }
+                    // Shifted physical period: zen toggle (see note at
+                    // the top of the Ctrl block).
+                    if let Physical::Code(Code::Period) = physical_key {
+                        if modifiers.shift() {
+                            return Some(Message::ToggleZen);
                         }
                     }
                     // Editor zoom (global, ungated — same style as the
@@ -2738,17 +3119,54 @@ pub fn theme(_app: &App) -> Theme {
 // View
 // ---------------------------------------------------------------------------
 
+/// Decide chrome visibility from zen mode and the panel flags.
+/// Returns `(topbar, left_sidebar, right_inspector, status_bar)` visible:
+/// zen hides everything regardless of the panel flags (which are
+/// preserved untouched underneath and restored on exit); otherwise the
+/// topbar/status bar always show and the sidebars mirror their flags.
+/// Pure; unit-tested.
+fn zen_visibility(zen: bool, show_left: bool, show_right: bool) -> (bool, bool, bool, bool) {
+    if zen {
+        (false, false, false, false)
+    } else {
+        (true, show_left, show_right, true)
+    }
+}
+
 pub fn view(app: &App) -> Element<'_, Message> {
+    let (topbar_visible, left_visible, right_visible, status_visible) =
+        zen_visibility(app.zen, app.show_left, app.show_right);
+
     let mut middle = row![].height(Fill).spacing(0);
-    if app.show_left {
+    if left_visible {
         middle = middle.push(left_sidebar(app));
     }
-    middle = middle.push(center_pane(app));
-    if app.show_right {
+    // In zen the center pane gets extra horizontal breathing room
+    // (48px each side), whatever its mode (editor/preview/graph);
+    // zen never changes the mode itself.
+    let center: Element<'_, Message> = if app.zen {
+        container(center_pane(app))
+            .padding([0.0f32, 48.0f32])
+            .width(Fill)
+            .height(Fill)
+            .into()
+    } else {
+        center_pane(app)
+    };
+    middle = middle.push(center);
+    if right_visible {
         middle = middle.push(right_inspector(app));
     }
 
-    let base = column![top_bar(app), middle, status_bar(app)].height(Fill);
+    let mut base_col = column![].height(Fill);
+    if topbar_visible {
+        base_col = base_col.push(top_bar(app));
+    }
+    base_col = base_col.push(middle);
+    if status_visible {
+        base_col = base_col.push(status_bar(app));
+    }
+    let base = base_col;
     if app.show_shortcuts {
         stack![base, shortcuts_overlay()].into()
     } else {
@@ -3050,20 +3468,50 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
         let mut dropdown = column![text("Results").size(12).color(TEXT_MUTED)]
             .spacing(SPACE_4)
             .padding([0.0, SPACE_12]);
-        for (i, id) in app.search_results.iter().enumerate() {
-            let label = file_label(id);
-            let label = if label == *id {
-                label
-            } else {
-                format!("{label} ({id})")
-            };
-            dropdown = dropdown.push(
-                button(text(label).size(13).width(Fill))
-                    .width(Fill)
-                    .style(theme::nav_button_style(i == app.palette.selected()))
-                    .padding([SPACE_4, SPACE_8])
-                    .on_press(Message::OpenFile(id.clone())),
-            );
+        let mut divider_shown = false;
+        for (i, item) in app.search_results.iter().enumerate() {
+            let selected = i == app.palette.selected();
+            match item {
+                DropdownItem::Note(id) => {
+                    let label = file_label(id);
+                    let label = if label == *id {
+                        label
+                    } else {
+                        format!("{label} ({id})")
+                    };
+                    dropdown = dropdown.push(
+                        button(text(label).size(13).width(Fill))
+                            .width(Fill)
+                            .style(theme::nav_button_style(selected))
+                            .padding([SPACE_4, SPACE_8])
+                            .on_press(Message::OpenFile(id.clone())),
+                    );
+                }
+                DropdownItem::Hit(hit) => {
+                    if !divider_shown {
+                        dropdown = dropdown
+                            .push(text("In text").size(12).color(TEXT_MUTED));
+                        divider_shown = true;
+                    }
+                    let meta = format!("{} · line {}", file_label(&hit.id), hit.line_no);
+                    // Snippet is pre-bounded by switcher (trimmed line,
+                    // max 160 chars); iced text wraps it in the sidebar.
+                    // True single-line ellipsis is a follow-up.
+                    dropdown = dropdown.push(
+                        button(
+                            column![
+                                text(hit.snippet.clone()).size(13).width(Fill),
+                                text(meta).size(11).color(TEXT_MUTED),
+                            ]
+                            .spacing(SPACE_4),
+                        )
+                        .width(Fill)
+                        .style(theme::nav_button_style(selected))
+                        .padding([SPACE_4, SPACE_8])
+                        .on_press(Message::OpenFile(hit.id.clone())),
+                    );
+                }
+            }
         }
         parts = parts.push(dropdown);
     }
@@ -3426,6 +3874,33 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
         }
     }
 
+    // Vault-wide unresolved dashboard (hidden when there are
+    // none). Placed after Outgoing links; final inspector order
+    // is settled by the integrator once the other inspector
+    // section patches (stats/trash/unlinked/...) land.
+    let mut unresolved_col =
+        column![section_header(&format!("Unresolved ({})", app.unresolved_total))]
+            .spacing(SPACE_8);
+    for (source, target) in app.unresolved_links.iter().take(UNRESOLVED_DISPLAY_CAP) {
+        unresolved_col = unresolved_col.push(
+            column![
+                note_button(source, false),
+                text(format!("[[{target}]]")).size(12).color(TEXT_MUTED),
+            ]
+            .spacing(2),
+        );
+    }
+    if app.unresolved_total > UNRESOLVED_DISPLAY_CAP {
+        unresolved_col = unresolved_col.push(
+            text(format!(
+                "+{} more",
+                app.unresolved_total - UNRESOLVED_DISPLAY_CAP
+            ))
+            .size(12)
+            .color(TEXT_MUTED),
+        );
+    }
+
     let mut tags_col = column![section_header("Tags")].spacing(SPACE_8);
     let all_tags = app.index.all_tags();
     if all_tags.is_empty() {
@@ -3527,16 +4002,19 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
         }
     }
 
-    let body = scrollable(
-        column![
-            Element::from(back_col),
-            Element::from(out_col),
-            Element::from(tags_col),
-            Element::from(outline_col),
-            Element::from(stats_col),
-        ]
+    let mut body_col = iced::widget::Column::new()
         .spacing(SPACE_24)
-        .padding(SPACE_16),
+        .padding(SPACE_16)
+        .push(Element::from(back_col))
+        .push(Element::from(out_col));
+    if app.unresolved_total > 0 {
+        body_col = body_col.push(Element::from(unresolved_col));
+    }
+    let body = scrollable(
+        body_col
+            .push(Element::from(tags_col))
+            .push(Element::from(outline_col))
+            .push(Element::from(stats_col)),
     )
     .height(Fill);
 
@@ -4721,6 +5199,235 @@ mod tests {
         assert_eq!(visible.len(), 200);
         assert_eq!(hidden, 0); // no "+N more" line at exactly 200
     }
+
+    // -- unresolved dashboard (consolidated into single mod tests) --
+    #[test]
+    fn collect_unresolved_exact_rows_in_id_order() {
+        let index = fixture_index();
+        let ids = vec!["A.md".to_string(), "B.md".to_string(), "C.md".to_string()];
+        let (rows, total) = collect_unresolved(&index, &ids, UNRESOLVED_CAP);
+        // No dedupe across notes: [[Missing]] appears once per
+        // linking note; within-note order is first-appearance.
+        assert_eq!(
+            rows,
+            vec![
+                ("A.md".to_string(), "Missing".to_string()),
+                ("B.md".to_string(), "Missing".to_string()),
+                ("B.md".to_string(), "Ghost".to_string()),
+            ]
+        );
+        assert_eq!(total, 3);
+    }
+
+    #[test]
+    fn collect_unresolved_cap_truncates_rows_not_total() {
+        let index = fixture_index();
+        let ids = vec!["A.md".to_string(), "B.md".to_string(), "C.md".to_string()];
+        let (rows, total) = collect_unresolved(&index, &ids, 2);
+        // Cap stops storage mid-B, but the total stays exact.
+        assert_eq!(
+            rows,
+            vec![
+                ("A.md".to_string(), "Missing".to_string()),
+                ("B.md".to_string(), "Missing".to_string()),
+            ]
+        );
+        assert_eq!(total, 3);
+        let (rows0, total0) = collect_unresolved(&index, &ids, 0);
+        assert!(rows0.is_empty());
+        assert_eq!(total0, 3);
+    }
+
+    #[test]
+    fn collect_unresolved_empty_and_unknown_ids() {
+        let index = Index::default();
+        let (rows, total) = collect_unresolved(&index, &[], UNRESOLVED_CAP);
+        assert!(rows.is_empty());
+        assert_eq!(total, 0);
+        // Unknown ids resolve to no unresolved rows (index API).
+        let (rows, total) =
+            collect_unresolved(&index, &["Nope.md".to_string()], UNRESOLVED_CAP);
+        assert!(rows.is_empty());
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn unresolved_caps_are_sane() {
+        assert_eq!(UNRESOLVED_CAP, 200);
+        assert_eq!(UNRESOLVED_DISPLAY_CAP, 20);
+    }
+
+    // -- list continuation (consolidated into single mod tests) --
+    #[test]
+    fn bullet_variants_preserve_marker_and_indent() {
+        assert_eq!(continuation_prefix("- item").as_deref(), Some("- "));
+        assert_eq!(continuation_prefix("* item").as_deref(), Some("* "));
+        assert_eq!(continuation_prefix("+ item").as_deref(), Some("+ "));
+        assert_eq!(continuation_prefix("  - nested").as_deref(), Some("  - "));
+        assert_eq!(continuation_prefix("\t* tabbed").as_deref(), Some("\t* "));
+    }
+
+    #[test]
+    fn ordered_increment_preserves_delimiter() {
+        assert_eq!(continuation_prefix("1. first").as_deref(), Some("2. "));
+        assert_eq!(continuation_prefix("9. ninth").as_deref(), Some("10. "));
+        assert_eq!(continuation_prefix("3) third").as_deref(), Some("4) "));
+        assert_eq!(continuation_prefix("  99. deep").as_deref(), Some("  100. "));
+    }
+
+    #[test]
+    fn task_next_is_always_unchecked() {
+        assert_eq!(continuation_prefix("- [ ] todo").as_deref(), Some("- [ ] "));
+        assert_eq!(continuation_prefix("- [x] done").as_deref(), Some("- [ ] "));
+        assert_eq!(continuation_prefix("- [X] done").as_deref(), Some("- [ ] "));
+        assert_eq!(continuation_prefix("  * [x] done").as_deref(), Some("  * [ ] "));
+    }
+
+    #[test]
+    fn non_list_lines_have_no_continuation() {
+        for line in [
+            "hello world",
+            "",
+            "   ",
+            "-nospace",
+            "1.nospace",
+            "1)nospace",
+            "> - quoted",
+            "# heading",
+        ] {
+            assert_eq!(continuation_prefix(line), None, "line {line:?}");
+        }
+        // Digits + '.' + space is an ordered marker by shape, whatever the
+        // digits mean in prose.
+        assert_eq!(continuation_prefix("2026. year").as_deref(), Some("2027. "));
+    }
+
+    #[test]
+    fn empty_list_item_detection() {
+        assert_eq!(empty_list_item("-"), Some((0, 1)));
+        assert_eq!(empty_list_item("- "), Some((0, 1)));
+        assert_eq!(empty_list_item("  - [ ]  "), Some((2, 7)));
+        assert_eq!(empty_list_item("- [x]"), Some((0, 5)));
+        assert_eq!(empty_list_item("12. "), Some((0, 3)));
+        assert_eq!(empty_list_item("- item"), None);
+        assert_eq!(empty_list_item("- [ ] todo"), None);
+        assert_eq!(empty_list_item("plain"), None);
+        assert_eq!(empty_list_item(""), None);
+        assert_eq!(empty_list_item("   "), None);
+        // Parse-level, continuation_prefix still yields a prefix for a bare
+        // marker; empty-exit precedence lives in should_continue/wiring.
+        assert_eq!(continuation_prefix("-").as_deref(), Some("- "));
+    }
+
+    #[test]
+    fn should_continue_only_at_end_of_nonempty_item() {
+        assert_eq!(should_continue("- item", 6).as_deref(), Some("- "));
+        assert_eq!(should_continue("- item", 3), None); // mid-line split
+        assert_eq!(should_continue("- item  ", 8).as_deref(), Some("- ")); // trailing ws, cursor at end
+        assert_eq!(should_continue("- item  ", 6).as_deref(), Some("- ")); // cursor at content end
+        assert_eq!(should_continue("- [ ] a", 7).as_deref(), Some("- [ ] "));
+        assert_eq!(should_continue("9. ninth", 8).as_deref(), Some("10. "));
+        assert_eq!(should_continue("-", 1), None); // empty item -> exit path
+        assert_eq!(should_continue("- ", 2), None); // empty item -> exit path
+        assert_eq!(should_continue("- [ ]", 5), None); // empty task -> exit
+        assert_eq!(should_continue("plain", 5), None);
+        assert_eq!(should_continue("- item", 99), None); // col past end
+    }
+
+    #[test]
+    fn should_continue_unicode_boundary_safe() {
+        // "- café": bytes '-'0 ' '1 'c'2 'a'3 'f'4, é = bytes 5..7, len 7.
+        assert_eq!(should_continue("- café", 7).as_deref(), Some("- "));
+        assert_eq!(should_continue("- café", 6), None); // inside é: no panic
+        assert_eq!(should_continue("- café", 5), None); // mid-line
+    }
+
+    // -- zen mode (consolidated into single mod tests) --
+    #[test]
+    fn zen_hides_all_chrome_regardless_of_panel_flags() {
+        // (topbar, left, right, status) all hidden in zen, whatever the
+        // underlying panel flags say.
+        assert_eq!(zen_visibility(true, true, true), (false, false, false, false));
+        assert_eq!(zen_visibility(true, true, false), (false, false, false, false));
+        assert_eq!(zen_visibility(true, false, true), (false, false, false, false));
+        assert_eq!(zen_visibility(true, false, false), (false, false, false, false));
+    }
+
+    #[test]
+    fn zen_off_mirrors_panel_flags() {
+        // Topbar + status always visible; sidebars mirror their flags.
+        assert_eq!(zen_visibility(false, true, true), (true, true, true, true));
+        assert_eq!(zen_visibility(false, true, false), (true, true, false, true));
+        assert_eq!(zen_visibility(false, false, true), (true, false, true, true));
+        assert_eq!(zen_visibility(false, false, false), (true, false, false, true));
+    }
+    #[test]
+    fn merge_orders_titles_first_and_caps_both() {
+        let out = merge_results(
+            vec!["a.md".into(), "b.md".into(), "c.md".into()],
+            vec![
+                hit("x.md", 1, "one"),
+                hit("y.md", 2, "two"),
+                hit("z.md", 3, "three"),
+            ],
+            2,
+            2,
+        );
+        assert_eq!(
+            out,
+            vec![
+                note("a.md"),
+                note("b.md"),
+                DropdownItem::Hit(hit("x.md", 1, "one")),
+                DropdownItem::Hit(hit("y.md", 2, "two")),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_keeps_hit_for_title_note() {
+        // Snippet value: a note may appear as a title row AND as a hit row.
+        let out = merge_results(vec!["a.md".into()], vec![hit("a.md", 3, "needle")], 8, 8);
+        assert_eq!(
+            out,
+            vec![note("a.md"), DropdownItem::Hit(hit("a.md", 3, "needle"))]
+        );
+    }
+
+    #[test]
+    fn merge_dedupes_same_id_and_line_first_wins() {
+        let out = merge_results(
+            vec![],
+            vec![
+                hit("a.md", 3, "first"),
+                hit("a.md", 3, "second"),
+                hit("a.md", 4, "other"),
+            ],
+            8,
+            8,
+        );
+        assert_eq!(
+            out,
+            vec![
+                DropdownItem::Hit(hit("a.md", 3, "first")),
+                DropdownItem::Hit(hit("a.md", 4, "other")),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_empty_and_hits_only() {
+        assert!(merge_results(vec![], vec![], 8, 8).is_empty());
+        let out = merge_results(vec![], vec![hit("a.md", 1, "x")], 8, 8);
+        assert_eq!(out, vec![DropdownItem::Hit(hit("a.md", 1, "x"))]);
+    }
+
+    #[test]
+    fn merge_zero_caps() {
+        // Caps honored even at zero (defensive; production callers pass 8/8).
+        assert!(merge_results(vec!["a.md".into()], vec![hit("a.md", 1, "x")], 0, 0).is_empty());
+    }
+}
 }
 
 #[cfg(test)]
