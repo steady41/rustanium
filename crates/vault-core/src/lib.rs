@@ -623,7 +623,8 @@ impl Vault {
     /// snapshot retries the prune).
     pub fn snapshot(&self) -> io::Result<NoteId> {
         let secs = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)?
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
             .as_secs();
         let name = unique_snapshot_name(&self.existing_snapshot_names()?, fmt_timestamp(secs));
         let snap_dir = self.snapshots_dir().join(&name);
@@ -855,12 +856,12 @@ impl Vault {
                     .write_all(bytes)
                     .and_then(|()| file.sync_all());
                 drop(file);
-                if result.is_ok() {
-                    tmp_ready = Some(tmp);
-                    break;
+                if let Err(e) = result {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
                 }
-                let _ = fs::remove_file(&tmp);
-                return result;
+                tmp_ready = Some(tmp);
+                break;
             }
             let Some(tmp) = tmp_ready else {
                 return Err(io::Error::new(
