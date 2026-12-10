@@ -392,6 +392,118 @@ fn today_id() -> String {
     format!("{y:04}-{m:02}-{d:02}.md")
 }
 
+/// Canonical daily-note template: vault-relative id of the one template
+/// consulted by `OpenToday`. Single fixed path by design (MVP); making it
+/// configurable is deferred (see DAILY_TEMPLATE.md).
+const DAILY_TEMPLATE_ID: &str = "Templates/Daily.md";
+
+/// Time-of-day `(hour, minute, second)` in UTC from seconds since the
+/// Unix epoch; wraps every 24h (date rollover is `ymd_from_days`' job).
+/// Pure and unit-tested. UTC because the daily patch is UTC throughout.
+fn hms_from_secs(secs: u64) -> (u32, u32, u32) {
+    let day_secs = secs % 86_400;
+    (
+        (day_secs / 3_600) as u32,
+        ((day_secs % 3_600) / 60) as u32,
+        (day_secs % 60) as u32,
+    )
+}
+
+/// Current Unix time in seconds (0 before the epoch / on clock error,
+/// matching `today_id`'s fallback).
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Substitute template variables in `template` (single left-to-right
+/// pass; substituted values are never rescanned):
+///
+/// * `{{date}}` → `date_id` without a trailing `.md` (the caller passes
+///   e.g. `"2026-12-10.md"`, yielding `"2026-12-10"`; a bare stem passes
+///   through unchanged);
+/// * `{{title}}` → `title` verbatim (for daily notes the caller passes
+///   the same date stem; the helper stays generic);
+/// * `{{time}}` → `HH:MM:SS` **UTC** time-of-day of `now_unix_secs`
+///   (UTC limitation inherited from the daily patch's `today_id`).
+///
+/// Tokens are exact: whitespace inside the braces is **not** trimmed, so
+/// `{{ date }}` is not a token. Unknown `{{...}}` tokens (and an
+/// unclosed `{{`) are left verbatim.
+fn apply_template_vars(
+    template: &str,
+    date_id: &str,
+    title: &str,
+    now_unix_secs: u64,
+) -> String {
+    let date = date_id.strip_suffix(".md").unwrap_or(date_id);
+    let (h, m, s) = hms_from_secs(now_unix_secs);
+    let time = format!("{h:02}:{m:02}:{s:02}");
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        match after.find("}}") {
+            Some(end) => {
+                match &after[..end] {
+                    "date" => out.push_str(date),
+                    "time" => out.push_str(&time),
+                    "title" => out.push_str(title),
+                    // Unknown token: copy through verbatim.
+                    other => {
+                        out.push_str("{{");
+                        out.push_str(other);
+                        out.push_str("}}");
+                    }
+                }
+                rest = &after[end + 2..];
+            }
+            // Unclosed "{{": the remainder is literal text.
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Create today's note (`daily_id`, an exact `YYYY-MM-DD.md` name).
+///
+/// If the canonical template [`DAILY_TEMPLATE_ID`] is present and
+/// readable, it is loaded, variable-substituted via
+/// [`apply_template_vars`], and written with `vault.save` (atomic
+/// temp+rename, parent dirs created). Any template-load failure
+/// (missing, unreadable, non-UTF-8) falls back to today's previous
+/// behaviour: `vault.create` an empty note. A template *save* failure
+/// is returned as-is (no silent empty-note fallback).
+///
+/// Race guard: if a file already exists at `daily_id` by the time we
+/// would save (externally created between the caller's `app.files`
+/// check and here), return `AlreadyExists` instead of overwriting it —
+/// the caller reindexes and opens it, mirroring the plain-create path.
+/// (A pre-existing but unreadable/non-UTF-8 file slips past the load
+/// probe and would be overwritten by the template; accepted edge.)
+fn create_today_note(vault: &Vault, daily_id: &str) -> std::io::Result<()> {
+    let Ok(template) = vault.load(DAILY_TEMPLATE_ID) else {
+        return vault.create(daily_id);
+    };
+    if vault.load(daily_id).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "daily note already exists",
+        ));
+    }
+    let stem = daily_id.strip_suffix(".md").unwrap_or(daily_id);
+    let substituted = apply_template_vars(&template, daily_id, stem, now_unix_secs());
+    vault.save(daily_id, &substituted)
+}
+
 // ---------------------------------------------------------------------------
 // Editor helpers
 // ---------------------------------------------------------------------------
@@ -676,10 +788,12 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         clear_search(app);
                     }
                 } else {
-                    // Exact date name via `create` (not create_unique): a
-                    // race with external creation surfaces as AlreadyExists,
-                    // in which case we fall through and just open the note.
-                    match vault.create(&id) {
+                    // Exact date name (not create_unique). `create_today_note`
+                    // applies Templates/Daily.md when present (see its docs)
+                    // and otherwise creates the note empty; a race with
+                    // external creation surfaces as AlreadyExists, in which
+                    // case we fall through and just open the note.
+                    match create_today_note(&vault, &id) {
                         Ok(()) => {
                             reindex(app);
                             if open_note(app, &id) {
@@ -1385,7 +1499,7 @@ fn status_bar(app: &App) -> Element<'_, Message> {
 
 #[cfg(test)]
 mod tests {
-    use super::ymd_from_days;
+    use super::{apply_template_vars, hms_from_secs, ymd_from_days};
 
     #[test]
     fn ymd_from_days_known_dates() {
@@ -1409,5 +1523,95 @@ mod tests {
         // (pre-1970) days exercise the era floor-division path.
         assert_eq!(ymd_from_days(-25_509), (1900, 2, 28));
         assert_eq!(ymd_from_days(-25_508), (1900, 3, 1));
+    }
+
+    // -- daily template substitution ---------------------------------------
+    //
+    // Pure logic only. The OpenToday handler / template file loading /
+    // vault.save path needs the GUI + a real vault (manual QA; see
+    // DAILY_TEMPLATE.md) — no coverage attempted here.
+
+    #[test]
+    fn template_substitutes_all_three_vars() {
+        // 90061s = 1 day + 01:01:01 UTC.
+        let out = apply_template_vars(
+            "# {{date}}\nTime {{time}} — {{title}}",
+            "2026-12-10.md",
+            "2026-12-10",
+            90_061,
+        );
+        assert_eq!(out, "# 2026-12-10\nTime 01:01:01 — 2026-12-10");
+        // Generic title: `title` is used verbatim, independent of date_id.
+        let out = apply_template_vars(
+            "{{title}} on {{date}}",
+            "2026-12-10.md",
+            "My Note",
+            0,
+        );
+        assert_eq!(out, "My Note on 2026-12-10");
+    }
+
+    #[test]
+    fn template_unknown_and_spaced_tokens_left_verbatim() {
+        // Exact tokens only: unknown names and whitespace-padded braces
+        // are not substituted and pass through untouched.
+        let template = "{{unknown}} {{ date }} {{}} {date} {{time2}}";
+        assert_eq!(
+            apply_template_vars(template, "2026-12-10.md", "2026-12-10", 0),
+            template
+        );
+    }
+
+    #[test]
+    fn template_repeated_tokens_all_replaced() {
+        let out = apply_template_vars(
+            "{{date}} {{date}} {{time}} {{time}} {{title}}{{title}}",
+            "2026-01-05.md",
+            "2026-01-05",
+            3_661, // 01:01:01 UTC
+        );
+        assert_eq!(out, "2026-01-05 2026-01-05 01:01:01 01:01:01 2026-01-052026-01-05");
+    }
+
+    #[test]
+    fn template_date_comes_from_date_id() {
+        // date_id with or without the .md suffix yields the same {{date}}.
+        assert_eq!(
+            apply_template_vars("{{date}}", "2026-12-10.md", "x", 0),
+            "2026-12-10"
+        );
+        assert_eq!(
+            apply_template_vars("{{date}}", "2026-12-10", "x", 0),
+            "2026-12-10"
+        );
+    }
+
+    #[test]
+    fn template_no_vars_passthrough() {
+        let template = "# Plain note\n\nNo tokens here.\n";
+        assert_eq!(
+            apply_template_vars(template, "2026-12-10.md", "2026-12-10", 12_345),
+            template
+        );
+        assert_eq!(apply_template_vars("", "2026-12-10.md", "t", 0), "");
+        // Unclosed token is literal text.
+        assert_eq!(
+            apply_template_vars("a {{date", "2026-12-10.md", "t", 0),
+            "a {{date"
+        );
+    }
+
+    #[test]
+    fn hms_from_secs_cases() {
+        let cases = [
+            (0, (0, 0, 0)),
+            (3_661, (1, 1, 1)),
+            (45_296, (12, 34, 56)),
+            (86_399, (23, 59, 59)),
+            (90_061, (1, 1, 1)), // wraps past midnight: time-of-day only
+        ];
+        for (secs, expected) in cases {
+            assert_eq!(hms_from_secs(secs), expected, "secs={secs}");
+        }
     }
 }
