@@ -14,7 +14,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use editor_preview::{
-    preview_view, render_preview, to_format, MarkdownHighlighter, MarkdownSettings, PreviewBlock,
+    preview_view_linked, render_preview, to_format, MarkdownHighlighter, MarkdownSettings,
+    PreviewBlock,
 };
 use graph_view::{ForceLayout, GraphData, GraphEvent, GraphNode, Viewport};
 use iced::keyboard::{self, key::Named, Key};
@@ -147,6 +148,9 @@ pub enum Message {
     OpenSearchSelected,
     ClearSearch,
     OpenFile(String),
+    /// A preview-mode link was clicked; payload is the raw destination
+    /// (wikilink target or markdown dest_url) from `preview_view_linked`.
+    OpenPreviewLink(String),
     ToggleFolder(String),
     OpenTag(String),
     CreateNote,
@@ -536,6 +540,23 @@ fn save_current(app: &mut App) -> bool {
     }
 }
 
+/// Pure decision for a preview-link click, factored for tests: opens the
+/// resolved note id, or reports the raw target as unresolved. Image
+/// destinations also land in `Unresolved` (they do not resolve to a note;
+/// rendering images is a separate preview-images feature).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreviewLinkAction {
+    Open(String),
+    Unresolved(String),
+}
+
+fn preview_link_action(resolved: Option<String>, target: &str) -> PreviewLinkAction {
+    match resolved {
+        Some(id) => PreviewLinkAction::Open(id),
+        None => PreviewLinkAction::Unresolved(target.to_string()),
+    }
+}
+
 /// Save a dirty current note first (aborting the switch if that
 /// fails), then load `id` into the editor.
 fn open_note(app: &mut App, id: &str) -> bool {
@@ -744,6 +765,24 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 // Escape while searching: hand keyboard focus back to the
                 // editor so typing continues in the note (A11Y.md R5).
                 task = iced::widget::operation::focus(EDITOR_ID);
+            }
+        }
+        Message::OpenPreviewLink(target) => {
+            // Resolve against the current note (alias/heading/.md stripped,
+            // path-then-unique-basename, per markdown-index `resolve`).
+            // Centre mode is left unchanged: still in Preview, `open_note`
+            // refreshes the preview blocks for the target note.
+            let resolved = app
+                .current_id
+                .as_ref()
+                .and_then(|cur| app.index.resolve(cur, &target));
+            match preview_link_action(resolved, &target) {
+                PreviewLinkAction::Open(id) => {
+                    open_note(app, &id);
+                }
+                PreviewLinkAction::Unresolved(t) => {
+                    app.status = format!("unresolved link: {t}");
+                }
             }
         }
         Message::OpenFile(id) => {
@@ -1359,7 +1398,13 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                         .color(TEXT_MUTED)
                         .into()
                 } else {
-                    container(scrollable(preview_view(&app.preview_blocks)).height(Fill))
+                    container(
+                        scrollable(preview_view_linked(
+                            &app.preview_blocks,
+                            Message::OpenPreviewLink,
+                        ))
+                        .height(Fill),
+                    )
                         .padding(SPACE_24)
                         .width(Fill)
                         .height(Fill)
@@ -1527,7 +1572,9 @@ fn status_bar(app: &App) -> Element<'_, Message> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_template_vars, hms_from_secs, ymd_from_days};
+    use super::{
+        apply_template_vars, hms_from_secs, preview_link_action, ymd_from_days, PreviewLinkAction,
+    };
 
     #[test]
     fn ymd_from_days_known_dates() {
@@ -1641,5 +1688,34 @@ mod tests {
         for (secs, expected) in cases {
             assert_eq!(hms_from_secs(secs), expected, "secs={secs}");
         }
+    }
+
+    #[test]
+    fn preview_link_action_opens_resolved() {
+        assert_eq!(
+            preview_link_action(Some("folder/Note.md".to_string()), "My Note"),
+            PreviewLinkAction::Open("folder/Note.md".to_string())
+        );
+    }
+
+    #[test]
+    fn preview_link_action_unresolved_keeps_raw_target() {
+        assert_eq!(
+            preview_link_action(None, "Missing Note"),
+            PreviewLinkAction::Unresolved("Missing Note".to_string())
+        );
+        // Image destinations resolve to None and report verbatim.
+        assert_eq!(
+            preview_link_action(None, "pic.png"),
+            PreviewLinkAction::Unresolved("pic.png".to_string())
+        );
+    }
+
+    #[test]
+    fn preview_link_action_empty_target_unresolved() {
+        assert_eq!(
+            preview_link_action(None, ""),
+            PreviewLinkAction::Unresolved(String::new())
+        );
     }
 }
