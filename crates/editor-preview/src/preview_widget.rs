@@ -83,10 +83,10 @@ where
                 .width(Fill)
                 .into()
         }
-        PreviewBlock::CodeBlock { text } => container(
+        PreviewBlock::CodeBlock { text: code } => container(
             // Owned String: the element lifetime 'a is independent of the
             // `blocks` borrow, so fragments must not borrow from `blocks`.
-            text(code_display_text(text).to_owned())
+            text(code_display_text(code).to_owned())
                 .size(13)
                 .font(Font::MONOSPACE)
                 .width(Fill),
