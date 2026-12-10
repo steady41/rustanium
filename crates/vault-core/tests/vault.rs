@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 
-use vault_core::{watch, Vault, VaultEvent};
+use vault_core::{watch, Vault, VaultEvent, SNAPSHOT_KEEP};
 
 fn vault_with_note(dir: &Path, rel: &str, content: &str) -> Vault {
     let path = dir.join(rel);
@@ -438,4 +438,445 @@ fn save_into_new_subdirs_inside_vault_still_works() {
 
     assert_eq!(vault.load(&"brand/new/deep/note.md".to_string()).unwrap(), "nested");
     assert!(dir.path().join("brand/new/deep/note.md").exists());
+}
+
+// -- Trash-based delete/restore ----------------------------------------------
+
+#[test]
+fn delete_moves_to_trash_and_scan_and_load_exclude_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = vault_with_note(dir.path(), "folder/note.md", "precious");
+
+    vault.delete(&"folder/note.md".to_string()).unwrap();
+
+    // Gone from the vault surface…
+    assert!(vault.scan().unwrap().is_empty());
+    let err = vault.load(&"folder/note.md".to_string()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    // …but intact under .trash/ at the same relative path.
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".trash/folder/note.md")).unwrap(),
+        "precious"
+    );
+    assert_eq!(vault.list_trash().unwrap(), ["folder/note.md"]);
+}
+
+#[test]
+fn delete_same_id_twice_uniquifies_with_number_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = vault_with_note(dir.path(), "note.md", "v1");
+
+    vault.delete(&"note.md".to_string()).unwrap();
+    vault.save(&"note.md".to_string(), "v2").unwrap();
+    vault.delete(&"note.md".to_string()).unwrap();
+
+    assert_eq!(vault.list_trash().unwrap(), ["note (2).md", "note.md"]);
+    assert_eq!(fs::read_to_string(dir.path().join(".trash/note.md")).unwrap(), "v1");
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".trash/note (2).md")).unwrap(),
+        "v2"
+    );
+}
+
+#[test]
+fn restore_roundtrip_restores_content_and_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = vault_with_note(dir.path(), "folder/note.md", "back again");
+
+    vault.delete(&"folder/note.md".to_string()).unwrap();
+    let restored = vault.restore(&"folder/note.md".to_string()).unwrap();
+
+    assert_eq!(restored, "folder/note.md");
+    assert_eq!(vault.load(&"folder/note.md".to_string()).unwrap(), "back again");
+    assert_eq!(ids(&vault.scan().unwrap()), ["folder/note.md"]);
+    assert!(vault.list_trash().unwrap().is_empty());
+}
+
+#[test]
+fn restore_onto_existing_original_is_already_exists_and_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = vault_with_note(dir.path(), "note.md", "old");
+
+    vault.delete(&"note.md".to_string()).unwrap();
+    vault.save(&"note.md".to_string(), "new").unwrap();
+
+    let err = vault.restore(&"note.md".to_string()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(vault.load(&"note.md".to_string()).unwrap(), "new");
+    // The trashed copy is still there, untouched.
+    assert_eq!(vault.list_trash().unwrap(), ["note.md"]);
+    assert_eq!(fs::read_to_string(dir.path().join(".trash/note.md")).unwrap(), "old");
+}
+
+#[test]
+fn erase_removes_permanently_and_restore_after_erase_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = vault_with_note(dir.path(), "note.md", "gone for good");
+
+    vault.delete(&"note.md".to_string()).unwrap();
+    vault.erase(&"note.md".to_string()).unwrap();
+
+    assert!(!dir.path().join(".trash/note.md").exists());
+    assert!(vault.list_trash().unwrap().is_empty());
+    let err = vault.restore(&"note.md".to_string()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    let err = vault.erase(&"note.md".to_string()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn list_trash_empty_when_missing_and_sorted_original_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+    assert!(vault.list_trash().unwrap().is_empty());
+
+    vault.save(&"b.md".to_string(), "b").unwrap();
+    vault.save(&"a/x.md".to_string(), "x").unwrap();
+    vault.save(&"z.MD".to_string(), "z").unwrap();
+    vault.delete(&"b.md".to_string()).unwrap();
+    vault.delete(&"a/x.md".to_string()).unwrap();
+    vault.delete(&"z.MD".to_string()).unwrap();
+    // Non-.md files under .trash are not listed.
+    fs::write(dir.path().join(".trash/junk.txt"), "junk").unwrap();
+
+    assert_eq!(vault.list_trash().unwrap(), ["a/x.md", "b.md", "z.MD"]);
+}
+
+#[test]
+fn delete_missing_note_is_not_found_and_creates_no_trash() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+
+    let err = vault.delete(&"missing.md".to_string()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(!dir.path().join(".trash").exists());
+}
+
+#[test]
+fn traversal_ids_rejected_on_delete_restore_and_erase() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = vault_with_note(dir.path(), "ok.md", "ok");
+
+    for bad in ["../x.md", "a/../../x.md", "..\\x.md", ""] {
+        let bad = bad.to_string();
+        assert_eq!(
+            vault.delete(&bad).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "delete {bad:?}"
+        );
+        assert_eq!(
+            vault.restore(&bad).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "restore {bad:?}"
+        );
+        assert_eq!(
+            vault.erase(&bad).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "erase {bad:?}"
+        );
+    }
+
+    assert_eq!(vault.load(&"ok.md".to_string()).unwrap(), "ok");
+    assert!(!dir.path().parent().unwrap().join("x.md").exists());
+}
+
+#[test]
+fn watcher_events_for_trash_paths_are_filtered() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let vault = vault_with_note(&root, "note.md", "v1");
+    let deleter = vault.clone();
+
+    let (tx, rx) = mpsc::channel();
+    let _watcher = watch(vault, tx).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Trashing the note still surfaces as Removed(original)…
+    deleter.delete(&"note.md".to_string()).unwrap();
+    assert!(
+        wait_for(&rx, &VaultEvent::Removed("note.md".to_string()), Duration::from_secs(5)),
+        "expected Removed(note.md) after trashing it"
+    );
+
+    // …and writing directly into .trash afterwards produces no events for
+    // the .trash/… path. The Removed wait above synchronises us past the
+    // trash move itself; the quiet window only has to outlast one
+    // debounce cycle (~200 ms), so 800 ms is generous. (Timing-sensitive
+    // by nature: on a heavily loaded CI box the OS event may simply
+    // arrive after the window — the assertion is "no .trash event", and
+    // the filter makes that hold regardless of arrival time.)
+    fs::write(root.join(".trash/direct.md"), "sneaky").unwrap();
+    let deadline = Instant::now() + Duration::from_millis(800);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(event) => {
+                let id = match &event {
+                    VaultEvent::Changed(id) | VaultEvent::Created(id) | VaultEvent::Removed(id) => id,
+                };
+                assert!(
+                    id != ".trash" && !id.starts_with(".trash/"),
+                    "unexpected trash event: {event:?}"
+                );
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+// -- Whole-vault snapshots (`.snapshots/<timestamp>/` copies of scan()): --
+
+fn write_note(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, content).unwrap();
+}
+
+#[test]
+fn snapshot_copies_three_notes_incl_nested_and_scan_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (rel, content) in [
+        ("a.md", "A"),
+        ("folder/b.md", "B"),
+        ("folder/deep/c.md", "C"),
+    ] {
+        write_note(root, rel, content);
+    }
+    let vault = Vault::open(root).unwrap();
+    assert!(vault.list_snapshots().unwrap().is_empty());
+
+    let snap = vault.snapshot().unwrap();
+    // "<YYYYMMDD>-<HHMMSS>" is 15 chars with one dash.
+    assert_eq!(snap.len(), 15, "snapshot name {snap:?}");
+    assert!(snap.starts_with("20"), "snapshot name {snap:?}");
+    assert_eq!(snap.chars().filter(|c| *c == '-').count(), 1);
+
+    // Snapshot copies live under the dot-directory, so scan() (which skips
+    // dot-dirs) still lists exactly the originals — copies are invisible.
+    assert_eq!(
+        ids(&vault.scan().unwrap()),
+        ["a.md", "folder/b.md", "folder/deep/c.md"]
+    );
+
+    for (rel, content) in [
+        ("a.md", "A"),
+        ("folder/b.md", "B"),
+        ("folder/deep/c.md", "C"),
+    ] {
+        let copied = root.join(".snapshots").join(&snap).join(rel);
+        assert_eq!(fs::read_to_string(&copied).unwrap(), content, "copy {rel}");
+    }
+    assert_eq!(vault.list_snapshots().unwrap(), vec![snap]);
+}
+
+#[test]
+fn snapshot_of_empty_vault_restores_zero_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+
+    let snap = vault.snapshot().unwrap();
+    assert_eq!(vault.list_snapshots().unwrap(), vec![snap.clone()]);
+    assert_eq!(vault.restore_snapshot(&snap).unwrap(), 0);
+}
+
+#[test]
+fn list_snapshots_sorted_dirs_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_note(root, "a.md", "A");
+    // Created out of order on purpose; listing must sort ascending.
+    for name in ["20260102-000000", "20260101-000000"] {
+        fs::create_dir_all(root.join(".snapshots").join(name)).unwrap();
+    }
+    // A plain file inside .snapshots/ is not a snapshot (dirs only).
+    fs::write(root.join(".snapshots/notes.txt"), "not a snapshot").unwrap();
+
+    let vault = Vault::open(root).unwrap();
+    assert_eq!(
+        vault.list_snapshots().unwrap(),
+        ["20260101-000000".to_string(), "20260102-000000".to_string()]
+    );
+    // The stray file does not disturb scan() either.
+    assert_eq!(ids(&vault.scan().unwrap()), ["a.md"]);
+}
+
+#[test]
+fn restore_overlays_modified_files_and_keeps_newer_extra_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_note(root, "a.md", "original-a");
+    write_note(root, "folder/b.md", "original-b");
+    let vault = vault_with_note(root, "a.md", "original-a");
+    // vault_with_note reopened the vault; rewrite b to be sure of content.
+    write_note(root, "folder/b.md", "original-b");
+
+    let snap = vault.snapshot().unwrap();
+
+    // Corrupt one snapshotted note and add a brand-newer note afterwards.
+    vault.save(&"a.md".to_string(), "corrupted").unwrap();
+    write_note(root, "extra.md", "added after snapshot");
+
+    let restored = vault.restore_snapshot(&snap).unwrap();
+    assert_eq!(restored, 2);
+
+    // Overlay semantics pinned: snapshotted files are back to snapshot
+    // content, and the note added since the snapshot is NOT deleted.
+    assert_eq!(vault.load(&"a.md".to_string()).unwrap(), "original-a");
+    assert_eq!(
+        vault.load(&"folder/b.md".to_string()).unwrap(),
+        "original-b"
+    );
+    assert_eq!(
+        vault.load(&"extra.md".to_string()).unwrap(),
+        "added after snapshot"
+    );
+    assert_eq!(
+        ids(&vault.scan().unwrap()),
+        ["a.md", "extra.md", "folder/b.md"]
+    );
+
+    // Restore is idempotent (snapshot itself untouched by restoring).
+    assert_eq!(vault.restore_snapshot(&snap).unwrap(), 2);
+}
+
+#[test]
+fn restore_rejects_invalid_snapshot_names_and_missing_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = vault_with_note(dir.path(), "a.md", "A");
+    vault.snapshot().unwrap();
+
+    for bad in ["../evil", "..", "a/b", "a\\b", "", "/abs", "2026/../x", "."] {
+        let err = vault.restore_snapshot(&bad.to_string()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "restore {bad:?}");
+    }
+
+    let err = vault
+        .restore_snapshot(&"20260101-000000".to_string())
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn snapshot_prunes_oldest_beyond_keep_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_note(root, "a.md", "A");
+    // SNAPSHOT_KEEP + 1 pre-existing (empty) snapshot dirs, older by name
+    // than anything snapshot() will create today; with the new snapshot
+    // that is KEEP+2 total, so the 2 oldest must be pruned.
+    let total_fake = SNAPSHOT_KEEP + 1;
+    for i in 0..total_fake {
+        fs::create_dir_all(root.join(".snapshots").join(format!("20260101-{i:06}"))).unwrap();
+    }
+    let vault = Vault::open(root).unwrap();
+
+    vault.snapshot().unwrap();
+
+    let listed = vault.list_snapshots().unwrap();
+    assert_eq!(listed.len(), SNAPSHOT_KEEP);
+    // Oldest two fake dirs pruned; the third fake is now the oldest kept.
+    assert!(!root.join(".snapshots/20260101-000000").exists());
+    assert!(!root.join(".snapshots/20260101-000001").exists());
+    assert_eq!(listed[0], "20260101-000002");
+}
+
+#[test]
+fn scan_reports_size_in_bytes_ascii_and_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = vault_with_note(dir.path(), "a.md", "hello");
+    fs::write(dir.path().join("b.md"), "café").unwrap(); // é = 2 UTF-8 bytes
+
+    let notes = vault.scan().unwrap();
+    let size_of = |id: &str| notes.iter().find(|n| n.id == id).unwrap().size;
+    assert_eq!(size_of("a.md"), 5);
+    assert_eq!(size_of("b.md"), 5);
+    assert_eq!(vault.total_bytes().unwrap(), 10);
+}
+
+#[test]
+fn total_bytes_sums_nested_and_empty_vault_is_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = Vault::open(dir.path()).unwrap();
+    assert_eq!(empty.total_bytes().unwrap(), 0);
+
+    let vault = vault_with_note(dir.path(), "sub/deep/x.md", "1234567");
+    fs::write(dir.path().join("y.md"), "ab").unwrap();
+    assert_eq!(vault.total_bytes().unwrap(), 9);
+}
+
+#[test]
+fn total_bytes_missing_root_errors_like_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("gone");
+    fs::create_dir_all(&root).unwrap();
+    let vault = Vault::open(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(vault.scan().is_err());
+    assert!(vault.total_bytes().is_err());
+}
+
+// -- save_bytes_unique (clipboard paste attachments) ------------------------
+
+#[test]
+fn save_bytes_unique_roundtrip_preserves_binary_and_creates_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+    let bytes: Vec<u8> = (0u8..=255).collect();
+
+    let id = vault
+        .save_bytes_unique(&"assets/deep/paste.png".to_string(), &bytes)
+        .unwrap();
+
+    assert_eq!(id, "assets/deep/paste.png");
+    // vault-core has no load_bytes; read through the public root path.
+    assert_eq!(fs::read(vault.root().join(&id)).unwrap(), bytes);
+}
+
+#[test]
+fn save_bytes_unique_numbers_taken_names_without_overwriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+
+    let first = vault
+        .save_bytes_unique(&"assets/paste.png".to_string(), b"first")
+        .unwrap();
+    let second = vault
+        .save_bytes_unique(&"assets/paste.png".to_string(), b"second")
+        .unwrap();
+    let third = vault
+        .save_bytes_unique(&"assets/paste.png".to_string(), b"third")
+        .unwrap();
+
+    assert_eq!(first, "assets/paste.png");
+    assert_eq!(second, "assets/paste 1.png");
+    assert_eq!(third, "assets/paste 2.png");
+    // Earlier files are untouched (never overwritten).
+    assert_eq!(fs::read(vault.root().join(&first)).unwrap(), b"first");
+    assert_eq!(fs::read(vault.root().join(&second)).unwrap(), b"second");
+    assert_eq!(fs::read(vault.root().join(&third)).unwrap(), b"third");
+}
+
+#[test]
+fn save_bytes_unique_rejects_traversal_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+    let absolute = dir.path().join("evil.png").to_string_lossy().into_owned();
+
+    for bad in [
+        "../evil.png".to_string(),
+        "assets/../../evil.png".to_string(),
+        absolute,
+    ] {
+        let err = vault
+            .save_bytes_unique(&bad, b"evil")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "id {bad:?}");
+    }
+
+    assert!(!dir.path().parent().unwrap().join("evil.png").exists());
+    assert!(!dir.path().join("evil.png").exists());
 }
