@@ -1536,7 +1536,14 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                     .id(EDITOR_ID)
                     .placeholder("Write markdown…")
                     .on_action(Message::EditorAction)
-                    .highlight_with::<MarkdownHighlighter>(MarkdownSettings, to_format)
+                    .highlight_with::<MarkdownHighlighter>(
+                        MarkdownSettings {
+                            query: None,
+                            unresolved: std::collections::HashSet::new(),
+                            highlight_word: None,
+                        },
+                        to_format,
+                    )
                     .style(theme::editor_style)
                     .height(Fill),
             )
