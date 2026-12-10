@@ -317,3 +317,9 @@ ready (apply-check passes at `2e1e4b2`, additive `find_unlinked_
 mentions` helper, 10 tests; app follow-up consumes content-search's
 retained note texts, call on selection change only) — slot it
 after aliases: … heading-lines → aliases → unlinked → daily-note …
+Update: `notes-wave1/perf-cache-patch/perf-cache.patch` ready
+(apply-check passes at `2e1e4b2`; App `parsed_cache` keyed
+(mtime,len) skips load+parse on reindex, pruned to scanned ids;
+disjoint from the last-saved snapshot sites) — queue after the
+review fixes, before/after content-search at orchestrator
+sequencing; re-review hunks if incremental PollVault lands first.
