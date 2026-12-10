@@ -158,3 +158,98 @@ Any fence line toggles (``` vs `~~~` mismatch not tracked).
   adjacency map (representation is private, no API change needed).
 - `Index` is a plain owned struct with no internal locking — synchronise in
   the app if shared across threads.
+
+## Wave2b additions
+
+Stage A additions only; no existing public API changed and no new
+dependencies. (Verified by reading — no local cargo run this stage; CI runs
+the suite. The two bullets above are superseded by the cache note below.)
+
+### `rewrite_links`
+
+```rust
+pub fn rewrite_links(text: &str, old: &NoteId, new: &NoteId) -> String
+```
+
+Top-level free function next to `parse_note`, for applying a rename to note
+text vault-wide (caller owns file IO: read → `rewrite_links` → write →
+re-`parse_note`/re-`upsert`).
+
+- Matches wikilinks `[[t]]`, `[[t|a]]`, `[[t#h]]`, `[[t#h|a]]`, embeds
+  `![[...]]`, markdown links `[text](t)` / `[text](t#h)`, plus `![text](t)`
+  markdown embeds (consistent with `parse_note`).
+- Match test: strip a trailing `.md` (case-insensitive) from target and from
+  `old`; equal to `old`-without-`.md` ⇒ path form, else equal to
+  `old`'s basename/stem ⇒ stem form. Path form wins when both coincide
+  (`old` at vault root). Matching is otherwise literal (no `./` or
+  relative-folder normalisation, case-sensitive).
+- Replacement keeps the matched style: path form ⇒ `new` without `.md`;
+  stem form ⇒ `new`'s stem. Markdown links keep a `.md` suffix iff the
+  original target had one (suffix case preserved as written); wikilink
+  rewrites never carry `.md`. Only the target core is spliced — alias,
+  heading, `!` prefix, link text, whitespace inside `[[ ... ]]`, and any
+  markdown `"title"` are preserved byte-for-byte; non-matching text is
+  byte-identical (line endings incl. `\r\n` and a missing final newline
+  included), and `[[#Heading]]` self-links are untouched.
+- Skips fenced code blocks and same-line inline code spans (same scanner
+  regions as `parse_note`). Frontmatter is not treated specially.
+- **Ambiguity (accepted MVP behaviour, also in the fn's rustdoc):** matching
+  is purely textual with no vault to consult, so a stem link `[[old]]` is
+  rewritten even if it actually pointed at a different folder's same-stem
+  note.
+- Empty `old`/`new` (after `.md` stripping) ⇒ input returned unchanged.
+
+Tests: `rewrite_path_wikilink`, `rewrite_stem_wikilink_alias_and_heading_preserved`
+(incl. spaced `[[ old | … ]]` and `[[#Self]]` untouched), `rewrite_embed_preserved`,
+`rewrite_markdown_link_md_suffix_preserved` (path/stem × `.md`/no-suffix,
+external URL untouched), `rewrite_nonmatching_untouched`,
+`rewrite_skips_fence_and_inline_code`, `rewrite_rename_to_different_folder`
+(path form → new path, stem form → new stem).
+
+### Backlinks cache
+
+`Index` gains one private field; no public API change:
+
+```rust
+backlinks_cache:
+    std::cell::RefCell<Option<std::collections::HashMap<NoteId, Vec<NoteId>>>>
+```
+
+- `backlinks(id)` on a cache miss builds the full resolved adjacency in
+  `build_backlinks` — for each registered note (those without a parse
+  contribute nothing), resolve each of its links exactly once and accumulate
+  target → sources in a `BTreeSet` (so each source list stays sorted and
+  de-duplicated, identical results to the previous on-demand scan) — then
+  stores it in the `RefCell` and answers from it. Cache hits are one hashmap
+  lookup + clone of that note's source list. The read borrow is dropped
+  before building, and `resolve` never touches the cache, so there is no
+  re-entrancy/borrow conflict.
+- Invalidation: `register`, `upsert`, and `remove` each set the cache to
+  `None` via `get_mut()` (they already hold `&mut self`), so the next
+  `backlinks` call rebuilds — stale results are impossible through the
+  public API, no manual invalidation needed. (Idempotent re-`register` also
+  invalidates; harmless.)
+- Threading: the `RefCell` makes `Index` **`!Sync`** (still `Send` by
+  ownership). Noted in the struct and crate rustdocs: keep an `Index` on one
+  thread, or externally synchronise sharing. The crate never offered shared
+  concurrent mutation; fields remain private.
+- Cost now: one build O(notes × links × resolve-scan) per mutation epoch,
+  then O(1)-ish per `backlinks` call. `outgoing`/`unresolved` unchanged
+  (still resolve on demand per note).
+
+Tests: existing backlink tests (`index_outgoing_and_backlinks`,
+`upsert_replaces_stale_links`, `remove_cleans_backlinks`) are unchanged and
+remain valid by construction (same adjacency, same sorted/deduped output).
+New explicit regressions: `backlinks_cache_invalidated_on_upsert`
+(A→B, backlinks(B)=[A] twice — second from cache — then A→C upserted;
+backlinks(B)=∅ and backlinks(C)=[A]) and
+`backlinks_cache_invalidated_on_register` (link unresolved until its target
+is registered; registering flips backlinks(B) to [A]).
+
+### Deviations
+
+None from the Stage A spec. Interpretation notes: path-form precedence when
+`old` is at the vault root (path == stem); markdown `.md`-suffix preservation
+applied to stem matches as well as path matches; `![text](...)` embeds are
+rewritten too; frontmatter is scanned like body text (only code regions are
+skipped). Pre-existing 13 tests untouched.

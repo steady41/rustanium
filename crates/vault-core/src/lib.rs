@@ -1,7 +1,9 @@
 //! Vault filesystem layer for a plain-folder-of-Markdown notes app.
 //!
 //! A vault is a folder of `.md` files. [`NoteId`]s are paths relative to the
-//! vault root, joined with forward slashes.
+//! vault root, joined with forward slashes. Notes can be renamed
+//! ([`Vault::rename`], never overwriting), deleted ([`Vault::delete`]), or
+//! created under the next free variant of a name ([`Vault::create_unique`]).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -193,6 +195,113 @@ impl Vault {
             .create_new(true)
             .open(&target)?;
         Ok(())
+    }
+
+    /// Rename note `id` to `new_id`, creating the target's parent dirs.
+    ///
+    /// Both ids go through the traversal guard. The source must exist
+    /// (`NotFound` propagates) and the target must not exist (`AlreadyExists`;
+    /// an existing target is never overwritten). Renaming a file onto itself
+    /// — the same resolved path, e.g. `"a.md"` to `"./a.md"` — is a no-op
+    /// returning `Ok(())` (the source is still checked to exist first).
+    pub fn rename(&self, id: &NoteId, new_id: &NoteId) -> io::Result<()> {
+        let source = self.resolve(id)?;
+        let target = self.resolve(new_id)?;
+        if source.file_name().is_none() || target.file_name().is_none() {
+            return Err(invalid_input("note id has no file name"));
+        }
+        // Propagates NotFound when the source does not exist.
+        fs::metadata(&source)?;
+        if source == target {
+            return Ok(());
+        }
+        match fs::symlink_metadata(&target) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "target note already exists",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(&source, &target)
+    }
+
+    /// Delete note `id`. Errors (e.g. `NotFound`) propagate.
+    pub fn delete(&self, id: &NoteId) -> io::Result<()> {
+        fs::remove_file(self.resolve(id)?)
+    }
+
+    /// Create an empty note named like `want_id`, choosing a free variant if
+    /// it is taken: try `want_id` itself, then `" 2"`, `" 3"`, ... inserted
+    /// before the `.md` extension, or appended at the end when there is no
+    /// `.md` extension. At most 1000 candidates are tried (the unsuffixed
+    /// name plus suffixes 2–1000); if all are taken, `AlreadyExists` is
+    /// returned. Parent dirs are created first. Returns the actual
+    /// [`NoteId`] used, built from the final relative path with forward
+    /// slashes.
+    pub fn create_unique(&self, want_id: &NoteId) -> io::Result<NoteId> {
+        let resolved = self.resolve(want_id)?;
+        let file_name = resolved
+            .file_name()
+            .ok_or_else(|| invalid_input("note id has no file name"))?
+            .to_string_lossy()
+            .into_owned();
+        let parent = resolved
+            .parent()
+            .ok_or_else(|| invalid_input("note id has no parent directory"))?
+            .to_path_buf();
+        fs::create_dir_all(&parent)?;
+
+        // (file stem, original-case extension) when the name ends in `.md`;
+        // otherwise suffixes append to the whole file name.
+        let md_parts = if is_md(&resolved) {
+            let stem = resolved
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file_name.clone());
+            let ext = resolved
+                .extension()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Some((stem, ext))
+        } else {
+            None
+        };
+
+        for attempt in 0..1000 {
+            let candidate_name = if attempt == 0 {
+                file_name.clone()
+            } else {
+                let n = attempt + 1;
+                match &md_parts {
+                    Some((stem, ext)) => format!("{stem} {n}.{ext}"),
+                    None => format!("{file_name} {n}"),
+                }
+            };
+            let candidate = parent.join(&candidate_name);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    drop(file);
+                    return relative_id(&self.root, &candidate)
+                        .ok_or_else(|| invalid_input("created note is outside the vault root"));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no free note name within 1000 attempts",
+        ))
     }
 
     /// Resolve `id` to a path inside the vault, rejecting absolute ids and

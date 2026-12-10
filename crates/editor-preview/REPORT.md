@@ -325,3 +325,164 @@ and re-run `cargo check`. No tokio anywhere (`thread-pool` executor).
 - Image alt text becomes a `Link(dest)` span (no image rendering here).
 - Wikilink display/target containing `[`/`]` left literal; `![[…]]` embeds
   not special-cased; placeholder-destination collision risk noted above.
+
+---
+
+# WAVE 2B APPENDIX — preview widget (`preview_view`)
+
+Stage A deliverable: `src/preview_widget.rs`, re-exported at the crate root.
+Demo bin (`demo-editor`) untouched. Existing 15 lib tests untouched; 5 new
+pure-helper tests added (20 total expected at CI). **No cargo was run locally
+for this stage** (laptop constraint) — widget construction is compile-checked
+by CI only, not unit-tested; the unit tests cover only the factored pure
+helpers (`list_prefixes`, `heading_size`/`heading_top_padding`,
+`font_for_kind`, colour helpers, `code_display_text`).
+
+## Public API (verbatim, as built)
+
+```rust
+// editor_preview::preview_widget::preview_view
+// (re-exported as editor_preview::preview_view)
+pub fn preview_view<'a, Message>(blocks: &[PreviewBlock]) -> iced::Element<'a, Message>
+where
+    Message: 'a;
+```
+
+Returns a `Column` (width `Fill`, spacing 12) with one element per block, in
+order, no `scrollable` inside — the caller wraps it. Empty slice → empty
+column. All text fragments are cloned into owned strings, so the element
+lifetime `'a` is independent of the `blocks` borrow.
+
+## iced 0.14 types used (verified on docs.rs, iced_widget 0.14.2 / iced_core 0.14.0)
+
+```rust
+// iced_widget::helpers — rich_text
+pub fn rich_text<'a, Link, Message, Theme, Renderer>(
+    spans: impl AsRef<[Span<'a, Link, Renderer::Font>]> + 'a,
+) -> Rich<'a, Link, Message, Theme, Renderer>
+where Link: Clone + 'static, Theme: Catalog + 'a, Renderer: Renderer,
+      Renderer::Font: 'a
+
+// iced_core::text::Span — re-exported as iced::widget::text::Span
+pub struct Span<'a, Link = (), Font = Font> {
+    pub text: Cow<'a, str>,
+    pub size: Option<Pixels>,
+    pub line_height: Option<LineHeight>,
+    pub font: Option<Font>,
+    pub color: Option<Color>,
+    pub link: Option<Link>,
+    pub highlight: Option<Highlight>,
+    pub padding: Padding,
+    pub underline: bool,        // <-- underline IS supported in 0.14
+    pub strikethrough: bool,
+}
+// builders used: Span::new(text), .font(impl Into<Font>), .color(impl Into<Color>),
+//                .underline(bool)   (.link(..) deliberately never called — see below)
+
+// iced_widget::text::Rich — builders used
+pub fn size(self, size: impl Into<Pixels>) -> Self
+pub fn line_height(self, line_height: impl Into<LineHeight>) -> Self
+pub fn font(self, font: impl Into<Renderer::Font>) -> Self
+pub fn width(self, width: impl Into<Length>) -> Self
+pub fn style(self, style: impl Fn(&Theme) -> text::Style + 'a) -> Self
+//   where text::Style { pub color: Option<Color> }   (quote muted colour)
+
+// iced_core::text::LineHeight
+pub enum LineHeight { Relative(f32), Absolute(Pixels) }  // From<f32> also exists
+
+// iced_widget::container::Style
+pub struct Style {
+    pub text_color: Option<Color>,
+    pub background: Option<Background>,
+    pub border: Border,
+    pub shadow: Shadow,
+    pub snap: bool,
+}
+// builders used: Style::default().background(impl Into<Background>).border(impl Into<Border>)
+// Container: container(content).padding(impl Into<Padding>).width(..).height(..)
+//            .style(impl Fn(&Theme) -> container::Style + 'a)
+
+// iced_core::border::Border — NO per-side widths in 0.14 (verified):
+pub struct Border { pub color: Color, pub width: f32, pub radius: Radius }
+// builders used: Border::default().width(impl Into<Pixels>).rounded(impl Into<Radius>).color(..)
+// (no `widths`/per-side API exists — see Quote deviation below)
+
+// iced_core::padding::Padding
+pub struct Padding { pub top: f32, pub right: f32, pub bottom: f32, pub left: f32 }
+
+// iced::Theme::palette() -> Palette { background, text, primary, success, warning, danger }
+// iced::widget::{Column, container, text, rich_text, text::{Span, LineHeight, Style}}
+// iced::font::{Weight, Style as FontStyle}, iced::Font::{DEFAULT, MONOSPACE}
+```
+
+Span mapping (`iced::widget::text::Span<'a, (), iced::Font>`):
+
+| `SpanKind` | font | colour / underline |
+|---|---|---|
+| `Plain` | inherited (`None`); italic inside quotes | inherited |
+| `Bold` | `Weight::Bold` | inherited |
+| `Italic` | `FontStyle::Italic` (bold weight too inside headings) | inherited |
+| `Code` | `Font::MONOSPACE` | inherited |
+| `Link(_)` | inherited | fixed accent `Color::from_rgb(0.36, 0.54, 0.95)` + `underline(true)` |
+
+`Link` type parameter is pinned to `()` and `.link(..)` is never set: links
+are styled but **not clickable** (the generic `Message` cannot be constructed
+from a click; shell-side navigation needs a callback-taking API variant).
+
+## Styling choices per block
+
+- **Heading**: rich text, sizes 1:26 2:22 3:19 4:17 5:16 6:15 (out-of-range
+  → 15), default font bold, line height `Relative(1.25)`, wrapped in a
+  container with top padding by level (24/20/16/12) for space-before.
+- **Paragraph**: rich text size 16, `LineHeight::Relative(1.55)`, width Fill.
+- **ListItem**: same rich text with a prefix span — `"•  "` unordered,
+  `"N.  "` ordered; counter increments per consecutive ordered item and
+  resets on any non-ordered block (unordered items included). Pure helper
+  `list_prefixes(&[PreviewBlock]) -> Vec<Option<String>>` (parallel to
+  blocks, `None` for non-list blocks) — unit-tested.
+- **CodeBlock**: container, padding 12, width Fill; monospace text size 13
+  (verbatim text, trailing newlines trimmed for display); style closure
+  `|theme: &iced::Theme|` → raised background = palette background blended
+  8% toward palette text (darker on light themes, lighter on dark), border
+  radius 6, width 1, border colour blended 20%.
+- **Quote**: container with padding `left 12, right 8, top/bottom 6`;
+  rich text size 16 / line-height 1.55, plain spans forced italic, default
+  text colour muted via `Rich::style` closure (palette text at 70% alpha).
+- **Rule**: container height 1, width Fill, background = palette text at
+  25% alpha.
+
+## Deviations / limits
+
+- **Quote left border**: iced 0.14 `Border` has **no per-side widths**
+  (single uniform `width: f32`; verified on docs.rs) — so per the brief's
+  fallback branch, the quote uses a full 1px `palette.primary` border
+  around the padded container instead of a left-only 3px rule. A future
+  stage could compose a 3px-wide bar container in a row if that look is
+  wanted.
+- **Link clicks**: none (styled only, see above). Wikilink/URL navigation
+  belongs to the shell; `SpanKind::Link(dest)` data is preserved in
+  `render_preview` output for that purpose.
+- **Link accent colour is a fixed constant**, not `theme.palette().primary`:
+  span colours are static `Color`s fixed at construction and `preview_view`
+  receives no `Theme` — theme-resolved colours are used everywhere a style
+  closure exists (code surface/border, quote border + muted text, rule).
+- **Tables**: not rendered as tables (or at all) — `render_preview` does not
+  enable pulldown-cmark tables, so table markdown degrades to paragraphs
+  before this widget ever sees it. Later stage: enable tables in
+  `preview.rs` + a table block kind + grid widget here.
+- **Code blocks wrap long lines** (default text wrapping, no horizontal
+  scrolling inside the block).
+- **List numbering is positional** in the rendered block list (starting at
+  1 per run); the original list's start number is not preserved by
+  `PreviewBlock::ListItem`. Double-digit prefixes (`"10.  "`) are wider and
+  will wrap less tidily — accepted for stage A.
+- Nested lists/quotes already flatten in `render_preview` (wave-1 limits);
+  this widget renders the flattened blocks as given.
+- The wave-1 integration note "map `SpanKind` to fonts/colours in the shell"
+  is superseded for the preview pane by `preview_view`; the shell now only
+  wraps it in a scrollable and (later) wires link navigation.
+- Not locally compiled (per stage instructions): first CI build is the
+  compile check for the widget code. All iced APIs above were verified
+  against docs.rs 0.14.2/0.14.0 pages during implementation, and the two
+  lifetime traps (owned span fragments; owned code-block text) were fixed
+  by construction review.

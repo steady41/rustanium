@@ -152,3 +152,109 @@ During development a throwaway probe (standalone `rustc -O` build of `src/lib.rs
 - **No weighted edges** (alpha constant), **no touch gestures**, **no enter/exit animation** — extension points, none required.
 - **Minimal API (ponytail):** no `velocities()` getter, no spatial grid, no `rand`, no runtime deps in the lib.
 - Demo assumes desktop mouse input and a dark theme for its fixed canvas colours.
+
+---
+
+## WAVE 2B — widget extraction (appended; integrator codes against this section)
+
+**Status: NOT VERIFIED LOCALLY (no cargo run this round, per laptop constraint).** CI must run, from the workspace root (`~/Documents/notes`):
+
+```bash
+cargo test -p graph-view --lib            # layout tests + Viewport::fit tests
+cargo check -p graph-view --all-targets   # lib (widget) + demo-graph bin
+```
+
+**Preserved intact:** the wave-2 audit fixes from commit `7b606b2` in `src/lib.rs` — `set_position` invalidating `max_force` (`= f32::INFINITY`) and the empty-layout `max_force = 0.0` in `new()`, plus their tests (`set_position_invalidates_settled`, `empty_layout_is_settled_immediately`) — were present on read-back and are untouched. The lib.rs diff this round is only: `pub mod widget;` + one `pub use widget::{...}` re-export line. All pre-existing layout tests remain.
+
+### What moved
+
+Everything canvas-related left `src/main.rs` for the new library module **`src/widget.rs`** (re-exported at the crate root): `Viewport`, `GraphCanvas`, `CanvasState`, `GraphEvent`, the `canvas::Program` impl, `node_radius`, and the LOD constants. The demo is now only an embedding app (state + tick/viewport policy + subscription + demo data) and behaves as before (see Demo preservation).
+
+### Final public signatures (verbatim — code against exactly this)
+
+```rust
+// crate root re-exports (also available as graph_view::widget::*):
+pub use widget::{
+    node_radius, CanvasState, GraphCanvas, GraphEvent, Viewport, LABEL_DEGREE, LABEL_ZOOM,
+};
+
+pub const LABEL_ZOOM: f32 = 1.0;      // labels for all nodes at/above this viewport scale
+pub const LABEL_DEGREE: usize = 8;    // labels for hubs at/above this degree, any zoom
+pub fn node_radius(degree: usize) -> f32;   // 4.0 + 0.9 * min(degree, 14), screen px
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    pub scale: f32,
+    pub offset: (f32, f32),           // screen = world * scale + offset
+}
+impl Viewport {
+    pub fn fit(positions: &[(f32, f32)], size: (f32, f32)) -> Self;
+    pub fn to_screen(&self, world: (f32, f32)) -> (f32, f32);
+    pub fn to_world(&self, screen: (f32, f32)) -> (f32, f32);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GraphEvent {
+    Tick,                                            // never published by the canvas; app-side only
+    DragNode { idx: usize, pos: (f32, f32) },        // pos: canvas-relative cursor, on press + each move
+    DragEnd,
+    PanStart { pos: (f32, f32) },                    // pos: canvas-relative press point
+    Pan { pos: (f32, f32) },                         // pos: canvas-relative CURRENT pointer pos (absolute)
+    PanEnd,
+    Zoom { delta: f32, cursor: (f32, f32) },         // delta: multiplicative factor, canvas-clamped [0.5, 2.0]; cursor: canvas-relative anchor
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CanvasState {                 // the Program::State
+    pub hovered: Option<usize>,
+    pub dragging: Option<usize>,         // node index; NO grab offset (node centres on cursor, as demo)
+    pub panning_last: Option<iced::Point>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GraphCanvas<'a> {
+    pub data: &'a GraphData,
+    pub layout: &'a ForceLayout,
+    pub degrees: &'a [usize],
+    pub viewport: Viewport,              // copied snapshot taken in view()
+}
+
+impl<Message> iced::widget::canvas::Program<Message> for GraphCanvas<'_>
+where
+    Message: From<GraphEvent>,
+{
+    type State = CanvasState;
+    // update(): mouse/wheel -> Option<Action<Message>> publishing the GraphEvents above.
+    // draw(): viewport-transformed edges, degree-sized circles, LOD labels, hover/drag highlight.
+    // mouse_interaction(): Pointer over node, Grabbing while dragging/panning.
+}
+```
+
+**Required embedder glue:** the app's message type must implement `From<GraphEvent>` (conventionally a `Msg::Graph(GraphEvent)` variant + `#[derive...] impl From<GraphEvent> for Msg`). The canvas publishes `Message::from(GraphEvent::…)`; `GraphEvent::Tick` exists for the app's own subscription to send through the same channel but is never emitted by the canvas `update()`.
+
+**`Viewport::fit` semantics (the one form chosen — associated fn, no free fn):** bounds = min/max over *all* positions; `scale = min(size.x/span.x, size.y/span.y)` considering only axes with span > 0 (zero-span axis does not constrain); `offset` centres the bounds midpoint: `offset = (size/2 − mid·scale)` per axis. No margin, no scale clamp inside `fit`. Edge cases: empty positions → `scale = 1.0, offset = (0.0, 0.0)`; single/coincident points → `scale = 1.0`, point centred. Assumes finite positions and `scale != 0.0` for `to_world`. New pure tests in `widget.rs`: `fit_empty_is_identity`, `fit_single_point_centres_at_scale_one`, `fit_two_points_centroid_maps_to_centre` (numerical, incl. round-trip), `fit_zero_span_axis_does_not_constrain`, `fit_uses_all_points_extremes` — all deterministic f32-epsilon asserts.
+
+**Event semantics the integrator must match:**
+- All `pos`/`cursor` values are **canvas-relative screen pixels** (origin at canvas bounds top-left). Convert to world with `viewport.to_world(pos)` before `layout.set_position(...)`.
+- `Pan{pos}` is **absolute**, not a delta (deviation from the demo's internal `Pan(dx,dy)` message): record `PanStart.pos` (and each `Pan.pos`) in app state and apply `offset += pos − last`.
+- `Zoom.delta` is a **multiplicative factor** (~1.13/notch, clamped [0.5, 2.0] by the canvas per event), not raw wheel units. Keep the world point under `cursor` fixed (demo code in `src/main.rs` is the reference implementation) and clamp the app's own scale range.
+- Dragging has **no grab offset**: on press the app sets the node position to the world point under the cursor (demo behaviour preserved); re-pin via `set_position` after every tick while dragging so the sim doesn't fight the pointer.
+
+### Demo preservation notes (`src/main.rs` refactored, same behaviour)
+
+- App state now holds `viewport: Viewport` (was `offset`+`scale` fields) plus `pan_last: Option<(f32,f32)>` for absolute-`Pan` delta computation; `dragging`/`drag_world`/`panning` unchanged. `AppMessage` is now `Tick | Graph(GraphEvent)` with the `From<GraphEvent>` impl; `update` handles `GraphEvent::Tick` identically to `Tick` (shared `tick()` helper: `layout.tick(&data)` then re-pin dragged node via `set_position`).
+- Boot fit preserved: `Viewport::fit(positions, (1200−80, 800−80))`, then `offset += (40, 40)` (the old 80px margin) and scale clamped to the demo's `[0.05, 8.0]` — identical framing for the demo graph. **Resize refit remains the caller's job** (documented limit): neither widget nor demo refits on window resize; embedders should call `Viewport::fit` on first frame/resize if they want refitting.
+- Gated time subscription unchanged (`iced::time::every(16ms)` only while `!settled()` or a gesture is active). Demo data generation (LCG seed 42, hubs, sorted edges) byte-identical. `main()` unchanged. Widget code removed from the binary: node-radius/LOD logic, hit-testing, drawing, cursor interaction now come from the lib with identical constants/colours/thresholds.
+
+### Deviations from the stage-A sketch (deliberate, integrator please note)
+
+1. `Program` impl carries the bound `Message: From<GraphEvent>` (sketch omitted it; required for a generic `Message` to construct/publish `GraphEvent`s).
+2. `CanvasState.dragging` is `Option<usize>` with no grab-offset field — mirrors demo exactly (node centres on cursor).
+3. `Pan{pos}` absolute-position semantics (above) instead of the demo's internal delta message.
+4. `Viewport::fit` has no margin/clamp (demo applies both); added `to_screen`/`to_world` helpers and `LABEL_ZOOM`/`LABEL_DEGREE`/`node_radius` as public lib items so embedders share the demo's exact thresholds/sizing.
+
+### Known risks to verify in CI (this round was documentation/code-only, no cargo)
+
+- iced 0.14 `canvas::Program<Message>` generic impl with `From` bound + borrowed `GraphCanvas<'_>` inside `Element` — the main type-check risk (`cargo check -p graph-view --all-targets`).
+- Runtime event routing (hit-test vs. last-view snapshot, `cursor.position_in(bounds)`, `Action::publish(...).and_capture()`) — needs the demo GUI smoke run.
+- `Viewport::fit` test expectations were hand-computed; run `cargo test -p graph-view --lib` to confirm.

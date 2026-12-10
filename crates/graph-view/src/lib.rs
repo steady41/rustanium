@@ -256,6 +256,12 @@ fn seed_position(i: usize, n: usize) -> (f32, f32) {
     (radius * angle.cos(), radius * angle.sin())
 }
 
+pub mod widget;
+
+pub use widget::{
+    node_radius, CanvasState, GraphCanvas, GraphEvent, Viewport, LABEL_DEGREE, LABEL_ZOOM,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

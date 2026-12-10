@@ -173,6 +173,95 @@ impl PaletteState {
     }
 }
 
+/// One matching line found by [`search_contents`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    pub id: String,
+    pub line_no: usize,
+    pub snippet: String,
+}
+
+/// Maximum snippet length, in `char`s (not bytes).
+const SNIPPET_MAX_CHARS: usize = 160;
+/// Maximum total number of hits returned by [`search_contents`].
+const SEARCH_HIT_CAP: usize = 200;
+
+/// Search note texts for a case-insensitive substring, line by line.
+///
+/// - `notes` are `(note_id, full_text)` pairs.
+/// - Empty or whitespace-only `query` returns `vec![]`. Otherwise the
+///   trimmed query is matched case-insensitively (both sides lowercased
+///   with Unicode `to_lowercase`) as a substring of each line.
+/// - Every matching line is returned (not just the first per note), in
+///   input note order, then `line_no` ascending. `line_no` is 1-based.
+/// - `snippet` is the matching line trimmed, then truncated to at most
+///   160 `char`s on a char boundary. No decoration is added: no `"..."`
+///   prefix/suffix, the snippet is just the (possibly truncated) text.
+/// - At most 200 hits are returned; collection stops as soon as the cap
+///   is reached.
+pub fn search_contents(query: &str, notes: &[(String, String)]) -> Vec<SearchHit> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for (id, text) in notes {
+        for (idx, line) in text.lines().enumerate() {
+            if line.to_lowercase().contains(&q) {
+                let snippet: String = line.trim().chars().take(SNIPPET_MAX_CHARS).collect();
+                hits.push(SearchHit {
+                    id: id.clone(),
+                    line_no: idx + 1,
+                    snippet,
+                });
+                if hits.len() >= SEARCH_HIT_CAP {
+                    return hits;
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// Most-recently-used note ids, most-recent first, capped at 20 entries.
+#[derive(Debug, Clone, Default)]
+pub struct RecentNotes {
+    ids: Vec<String>,
+}
+
+/// Maximum number of entries kept by [`RecentNotes`].
+const RECENT_CAP: usize = 20;
+
+impl RecentNotes {
+    pub fn new() -> Self {
+        Self { ids: Vec::new() }
+    }
+
+    /// Record `id` as most recently used: any existing entry is moved to
+    /// the front (dedupe), and the tail is dropped beyond 20 entries.
+    /// An empty-string id is ignored.
+    pub fn touch(&mut self, id: impl Into<String>) {
+        let id = id.into();
+        if id.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.ids.iter().position(|x| *x == id) {
+            self.ids.remove(pos);
+        }
+        self.ids.insert(0, id);
+        self.ids.truncate(RECENT_CAP);
+    }
+
+    /// Ids from most to least recently used.
+    pub fn list(&self) -> Vec<String> {
+        self.ids.clone()
+    }
+
+    pub fn clear(&mut self) {
+        self.ids.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +380,132 @@ mod tests {
         let r = rank("note", &items);
         // "note" (exact+prefix+basename boosts) should be first regardless.
         assert_eq!(r[0].item.id, "short.md");
+    }
+
+    #[test]
+    fn search_contents_case_insensitive_line_numbers_multi_notes() {
+        let notes = vec![
+            (
+                "a.md".to_string(),
+                "Hello world\nsecond line\nsay HELLO again".to_string(),
+            ),
+            (
+                "b.md".to_string(),
+                "nothing here\n  HeLlO there  \nbye".to_string(),
+            ),
+        ];
+        let hits = search_contents("hello", &notes);
+        assert_eq!(
+            hits.iter().map(|h| (h.id.as_str(), h.line_no)).collect::<Vec<_>>(),
+            vec![("a.md", 1), ("a.md", 3), ("b.md", 2)]
+        );
+        // Snippet is the trimmed matching line (no decoration).
+        assert_eq!(hits[0].snippet, "Hello world");
+        assert_eq!(hits[2].snippet, "HeLlO there");
+    }
+
+    #[test]
+    fn search_contents_multiple_hits_same_note_ordered() {
+        let notes = vec![(
+            "n.md".to_string(),
+            "intro\nfind me one\nmiddle\nnothing\nfind me two\n\nfind me three".to_string(),
+        )];
+        let hits = search_contents("FIND ME", &notes);
+        assert_eq!(
+            hits.iter().map(|h| h.line_no).collect::<Vec<_>>(),
+            vec![2, 5, 7]
+        );
+        assert!(hits.iter().all(|h| h.id == "n.md"));
+    }
+
+    #[test]
+    fn search_contents_empty_or_whitespace_query_returns_empty() {
+        let notes = vec![("a.md".to_string(), "hello".to_string())];
+        assert!(search_contents("", &notes).is_empty());
+        assert!(search_contents("   \t  ", &notes).is_empty());
+    }
+
+    #[test]
+    fn search_contents_no_match_returns_empty() {
+        let notes = vec![("a.md".to_string(), "hello\nworld".to_string())];
+        assert!(search_contents("zzzz", &notes).is_empty());
+    }
+
+    #[test]
+    fn search_contents_snippet_truncation_char_boundary_safe() {
+        // Cyrillic (2-byte) + emoji (4-byte) line well over 160 chars,
+        // with the query at the end (matching happens before truncation).
+        let long_line = format!("{} needle", "я😀".repeat(100));
+        let notes = vec![("long.md".to_string(), long_line)];
+        let hits = search_contents("NEEDLE", &notes);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line_no, 1);
+        // No decoration: exactly the first 160 chars of the trimmed line.
+        assert_eq!(hits[0].snippet.chars().count(), 160);
+        assert!(hits[0].snippet.starts_with("я😀я😀"));
+    }
+
+    #[test]
+    fn search_contents_cap_200() {
+        let text = (1..=250)
+            .map(|i| format!("match line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let notes = vec![("big.md".to_string(), text)];
+        let hits = search_contents("match", &notes);
+        assert_eq!(hits.len(), 200);
+        assert_eq!(hits[0].line_no, 1);
+        assert_eq!(hits[199].line_no, 200);
+    }
+
+    #[test]
+    fn recent_notes_touch_order_mru_first() {
+        let mut r = RecentNotes::new();
+        r.touch("a.md");
+        r.touch("b.md");
+        r.touch("c.md");
+        assert_eq!(r.list(), vec!["c.md", "b.md", "a.md"]);
+    }
+
+    #[test]
+    fn recent_notes_dedupe_moves_to_front() {
+        let mut r = RecentNotes::new();
+        r.touch("a.md");
+        r.touch("b.md");
+        r.touch("c.md");
+        r.touch("a.md");
+        assert_eq!(r.list(), vec!["a.md", "c.md", "b.md"]);
+    }
+
+    #[test]
+    fn recent_notes_cap_20_drops_oldest() {
+        let mut r = RecentNotes::new();
+        for i in 0..25 {
+            r.touch(format!("note-{i}"));
+        }
+        let list = r.list();
+        assert_eq!(list.len(), 20);
+        assert_eq!(list[0], "note-24");
+        assert_eq!(list[19], "note-5");
+        assert!(!list.iter().any(|x| x == "note-4"));
+    }
+
+    #[test]
+    fn recent_notes_clear_empties_list() {
+        let mut r = RecentNotes::new();
+        r.touch("a.md");
+        r.touch("b.md");
+        r.clear();
+        assert!(r.list().is_empty());
+    }
+
+    #[test]
+    fn recent_notes_empty_id_ignored() {
+        let mut r = RecentNotes::new();
+        r.touch("");
+        assert!(r.list().is_empty());
+        r.touch("a.md");
+        r.touch(String::new());
+        assert_eq!(r.list(), vec!["a.md"]);
     }
 }

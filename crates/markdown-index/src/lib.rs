@@ -36,13 +36,19 @@
 //! headings, no HTML, no escape handling (`\[`, `\#`, ...), no URL-decoding.
 //! Markdown-link targets may not contain `)` or nested brackets.
 //!
+//! [`rewrite_links`] applies a note rename to wikilink/markdown-link targets
+//! in note text (see its docs for matching/style rules and the accepted
+//! stem ambiguity).
+//!
 //! # Index ([`Index`])
 //!
 //! Internal representation: a `BTreeSet<NoteId>` of registered ids plus a
-//! `HashMap<NoteId, ParsedNote>` of the last upserted parse per id. Queries
-//! (`outgoing`, `backlinks`, `all_tags`, ...) are computed on demand from
-//! that map, so `upsert`/`remove` can never leave stale reverse links behind.
-//! Vaults for a notes app UI are small enough that this simplicity wins.
+//! `HashMap<NoteId, ParsedNote>` of the last upserted parse per id. Other
+//! queries are computed on demand from that map. `backlinks` additionally
+//! builds the full resolved adjacency once and serves it from an interior
+//! `RefCell` cache; `register`/`upsert`/`remove` invalidate the cache, so it
+//! never serves stale links. That `RefCell` makes `Index` `!Sync`: keep one
+//! `Index` on one thread (externally synchronise to share it).
 //!
 //! Resolution (`resolve`): the heading/fragment part (`#...`) is ignored.
 //! A leading `./` or `/` is stripped and a trailing `.md` (any case) is
@@ -110,6 +116,286 @@ pub fn parse_note(text: &str) -> ParsedNote {
         tags,
         headings,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Rewriting links on rename
+// ---------------------------------------------------------------------------
+
+/// Precomputed `old`/`new` forms for [`rewrite_links`] matching.
+struct RenameTarget<'a> {
+    /// `old` without a trailing `.md`.
+    old_path: &'a str,
+    /// Last segment of `old_path`.
+    old_stem: &'a str,
+    /// `new` without a trailing `.md`.
+    new_path: &'a str,
+    /// Last segment of `new_path`.
+    new_stem: &'a str,
+}
+
+impl<'a> RenameTarget<'a> {
+    /// `Some(true)` = path-form match, `Some(false)` = stem-form match.
+    /// Path form wins when both match (`old` at the vault root, where path
+    /// and stem coincide).
+    fn match_form(&self, target: &str) -> Option<bool> {
+        if target.is_empty() {
+            return None;
+        }
+        let stripped = strip_md_suffix(target);
+        if stripped == self.old_path {
+            Some(true)
+        } else if stripped == self.old_stem {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn core(&self, is_path: bool) -> &str {
+        if is_path {
+            self.new_path
+        } else {
+            self.new_stem
+        }
+    }
+}
+
+/// Rewrite links to `old` in `text` so they point at `new` instead — used by
+/// the app on note rename to update links vault-wide. Purely textual: it
+/// needs no [`Index`] and touches no files.
+///
+/// Matched forms: wikilinks `[[target]]`, `[[target|alias]]`,
+/// `[[target#heading]]`, `[[target#heading|alias]]`, embeds `![[...]]`, and
+/// markdown links `[text](target)` / `[text](target#heading)` (including the
+/// `![text](target)` embed form). A target matches `old` when, after stripping
+/// a trailing `.md` (case-insensitive) from both sides, it equals `old`
+/// without `.md` (path form) or the basename/stem of `old` (stem form).
+///
+/// Replacement keeps the matched style: path form ⇒ `new` without `.md`,
+/// stem form ⇒ `new`'s stem. For markdown links a `.md` suffix is kept
+/// exactly as written when the original target had one (either form); for
+/// wikilinks the rewritten target never carries `.md`. Alias, heading, the
+/// `!` embed prefix, markdown link text, surrounding whitespace inside
+/// `[[ ... ]]`, and any markdown-link title are preserved verbatim. Only the
+/// matched target core is spliced; non-matching text is byte-identical.
+///
+/// Ambiguity (accepted MVP behaviour): matching is purely textual and
+/// stem-form links carry no folder, so `[[old]]` is rewritten even if it was
+/// meant for a *different* folder's same-stem note. There is no vault to
+/// disambiguate against.
+///
+/// Skips the same best-effort regions as [`parse_note`]: fenced code blocks
+/// and same-line inline code spans. A self-link `[[#Heading]]` (empty target)
+/// is untouched. If `old` or `new` is empty after stripping `.md`, `text` is
+/// returned unchanged. Frontmatter is not treated specially.
+pub fn rewrite_links(text: &str, old: &NoteId, new: &NoteId) -> String {
+    let old_path = strip_md_suffix(old.trim());
+    let new_path = strip_md_suffix(new.trim());
+    if old_path.is_empty() || new_path.is_empty() {
+        return text.to_string();
+    }
+    let old_stem = basename_of(old_path).to_string();
+    let new_stem = basename_of(new_path).to_string();
+    let ctx = RenameTarget {
+        old_path,
+        old_stem: &old_stem,
+        new_path,
+        new_stem: &new_stem,
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence = false;
+    // split_inclusive keeps each chunk's `\n`; peel `\r\n`/`\n` off so line
+    // endings (and a missing final newline) survive byte-identically.
+    for chunk in text.split_inclusive('\n') {
+        let (line, ending) = match chunk.strip_suffix("\r\n") {
+            Some(l) => (l, "\r\n"),
+            None => match chunk.strip_suffix('\n') {
+                Some(l) => (l, "\n"),
+                None => (chunk, ""),
+            },
+        };
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            out.push_str(chunk);
+            continue;
+        }
+        if in_fence {
+            out.push_str(chunk);
+            continue;
+        }
+        out.push_str(&rewrite_one_line(line, &ctx));
+        out.push_str(ending);
+    }
+    out
+}
+
+fn rewrite_one_line(line: &str, ctx: &RenameTarget) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < line.len() {
+        let rest = &line[i..];
+        let ch = rest.chars().next().unwrap();
+
+        if ch == '`' {
+            let run = rest.chars().take_while(|&c| c == '`').count();
+            match find_code_close(&rest[run..], run) {
+                Some(close) => {
+                    let end = i + run + close + run;
+                    out.push_str(&line[i..end]);
+                    i = end;
+                }
+                None => {
+                    out.push_str(&line[i..]); // rest of line is code
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if let Some(inner) = rest.strip_prefix("![[") {
+            if let Some(close) = inner.find("]]") {
+                out.push_str("![[");
+                out.push_str(&rewrite_wikilink(&inner[..close], ctx));
+                out.push_str("]]");
+                i += 3 + close + 2;
+                continue;
+            }
+        } else if let Some(inner) = rest.strip_prefix("[[") {
+            if let Some(close) = inner.find("]]") {
+                out.push_str("[[");
+                out.push_str(&rewrite_wikilink(&inner[..close], ctx));
+                out.push_str("]]");
+                i += 2 + close + 2;
+                continue;
+            }
+        }
+
+        let md_embed = ch == '!' && rest[1..].starts_with('[');
+        if ch == '[' || md_embed {
+            let bracket = if md_embed { i + 1 } else { i };
+            if let Some((rewritten, end)) = rewrite_markdown_link(line, bracket, md_embed, ctx)
+            {
+                out.push_str(&rewritten);
+                i = end;
+                continue;
+            }
+        }
+
+        out.push_str(&rest[..ch.len_utf8()]);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Rewrite only the target core inside a wikilink body, preserving alias,
+/// heading, and whitespace around the target verbatim.
+fn rewrite_wikilink(inner: &str, ctx: &RenameTarget) -> String {
+    let (left, alias_suffix) = match inner.split_once('|') {
+        Some((l, _)) => (l, &inner[l.len()..]),
+        None => (inner, ""),
+    };
+    let (target_region, heading_suffix) = match left.split_once('#') {
+        Some((t, _)) => (t, &left[t.len()..]),
+        None => (left, ""),
+    };
+    let Some(is_path) = ctx.match_form(target_region.trim()) else {
+        return inner.to_string();
+    };
+    let lead = target_region.len() - target_region.trim_start().len();
+    // trim_end() returns a prefix slice, so its len is the trailing-ws offset.
+    let trail_start = target_region.trim_end().len();
+    let mut out = String::with_capacity(inner.len());
+    out.push_str(&target_region[..lead]);
+    out.push_str(ctx.core(is_path));
+    out.push_str(&target_region[trail_start..]);
+    out.push_str(heading_suffix);
+    out.push_str(alias_suffix);
+    out
+}
+
+/// The `.md` suffix of `note_part` exactly as written (any case), or `""`.
+fn md_suffix_of(note_part: &str) -> &str {
+    if strip_md_suffix(note_part) != note_part {
+        &note_part[note_part.len() - 3..]
+    } else {
+        ""
+    }
+}
+
+/// Parses `[text](target...)` at `bracket` (index of `[`); on a structural
+/// match returns the rewritten (or byte-identical) link and its end index.
+/// Only the target token inside the parens is spliced: link text, a `#heading`
+/// suffix, `<...>` brackets, and any `"title"` after the target are preserved.
+fn rewrite_markdown_link(
+    line: &str,
+    bracket: usize,
+    embed: bool,
+    ctx: &RenameTarget,
+) -> Option<(String, usize)> {
+    let after = &line[bracket + 1..];
+    let close_bracket = after.find(']')?;
+    let text = &after[..close_bracket];
+    let rest = &after[close_bracket + 1..];
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let close_paren = rest.find(')')?;
+    let end = bracket + 1 + close_bracket + 1 + close_paren + 1;
+    let start = if embed { bracket - 1 } else { bracket };
+    let raw = &rest[1..close_paren]; // inside the parens
+
+    let lead = raw.len() - raw.trim_start().len();
+    let after_lead = &raw[lead..];
+    let mut angle = false;
+    let (token, token_span) = if after_lead.starts_with('<') {
+        match after_lead.find('>') {
+            Some(gt) => {
+                angle = true;
+                (&after_lead[1..gt], gt + 1)
+            }
+            None => {
+                let e = after_lead
+                    .find(|c: char| c.is_whitespace())
+                    .unwrap_or(after_lead.len());
+                (&after_lead[..e], e)
+            }
+        }
+    } else {
+        let e = after_lead
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(after_lead.len());
+        (&after_lead[..e], e)
+    };
+    let note_part = token.split('#').next().unwrap_or("");
+    let Some(is_path) = ctx.match_form(note_part) else {
+        return Some((line[start..end].to_string(), end));
+    };
+
+    let mut parens = String::with_capacity(raw.len());
+    parens.push_str(&raw[..lead]);
+    if angle {
+        parens.push('<');
+    }
+    parens.push_str(ctx.core(is_path));
+    parens.push_str(md_suffix_of(note_part)); // keep `.md` iff originally present
+    parens.push_str(&token[note_part.len()..]); // `#heading` suffix, if any
+    if angle {
+        parens.push('>');
+    }
+    parens.push_str(&after_lead[token_span..]); // e.g. ` "title"`
+
+    let mut link = String::with_capacity(end - start);
+    if embed {
+        link.push('!');
+    }
+    link.push('[');
+    link.push_str(text);
+    link.push_str("](");
+    link.push_str(&parens);
+    link.push(')');
+    Some((link, end))
 }
 
 // ---------------------------------------------------------------------------
@@ -447,11 +733,18 @@ fn parse_tag_at(line: &str, i: usize) -> Option<(String, usize)> {
 // ---------------------------------------------------------------------------
 
 /// In-memory index over a vault. See the crate docs for the representation
-/// (registered ids + last parsed note per id; queries computed on demand).
+/// (registered ids + last parsed note per id; `backlinks` serves a cached
+/// resolved adjacency, invalidated on every mutation).
+///
+/// `Index` is `!Sync` because the cache lives in a `RefCell` (interior
+/// mutability for `&self` queries); it stays `Send` by ownership like any
+/// owned struct. Keep it on one thread, or externally synchronise sharing.
 #[derive(Default)]
 pub struct Index {
     ids: BTreeSet<NoteId>,
     parsed: HashMap<NoteId, ParsedNote>,
+    backlinks_cache:
+        std::cell::RefCell<Option<std::collections::HashMap<NoteId, Vec<NoteId>>>>,
 }
 
 fn strip_md_suffix(s: &str) -> &str {
@@ -487,18 +780,21 @@ impl Index {
     /// Register an id with no parsed note (resolution target only).
     pub fn register(&mut self, id: &NoteId) {
         self.ids.insert(id.clone());
+        *self.backlinks_cache.get_mut() = None;
     }
 
     /// Insert or replace the parsed note for `id` (also registers `id`).
     pub fn upsert(&mut self, id: &NoteId, parsed: &ParsedNote) {
         self.ids.insert(id.clone());
         self.parsed.insert(id.clone(), parsed.clone());
+        *self.backlinks_cache.get_mut() = None;
     }
 
     /// Drop `id` and its parsed note; all derived queries forget it.
     pub fn remove(&mut self, id: &NoteId) {
         self.ids.remove(id);
         self.parsed.remove(id);
+        *self.backlinks_cache.get_mut() = None;
     }
 
     pub fn contains(&self, id: &NoteId) -> bool {
@@ -567,18 +863,42 @@ impl Index {
     }
 
     /// Ids of notes linking to `id`, sorted and de-duplicated.
+    ///
+    /// The first call after a mutation builds the full resolved adjacency
+    /// once (each parsed link resolves exactly once) and caches it in a
+    /// `RefCell`; later calls serve from the cache. `register`/`upsert`/
+    /// `remove` invalidate it, so results are never stale.
     pub fn backlinks(&self, id: &NoteId) -> Vec<NoteId> {
-        let mut out = BTreeSet::new();
-        for (src, parsed) in &self.parsed {
-            let links_here = parsed
-                .links
-                .iter()
-                .any(|l| self.resolve(src, &l.target).as_ref() == Some(id));
-            if links_here {
-                out.insert(src.clone());
+        {
+            let cache = self.backlinks_cache.borrow();
+            if let Some(map) = &*cache {
+                return map.get(id).cloned().unwrap_or_default();
+            }
+        } // borrow released before building (resolve() must not see it held)
+        let built = self.build_backlinks();
+        let result = built.get(id).cloned().unwrap_or_default();
+        let mut cache = self.backlinks_cache.borrow_mut();
+        *cache = Some(built);
+        result
+    }
+
+    /// Full resolved adjacency: target id -> sorted, de-duplicated sources.
+    /// Registered notes without a parsed note contribute no outgoing links.
+    fn build_backlinks(&self) -> HashMap<NoteId, Vec<NoteId>> {
+        let mut acc: HashMap<NoteId, BTreeSet<NoteId>> = HashMap::new();
+        for src in &self.ids {
+            let Some(parsed) = self.parsed.get(src) else {
+                continue;
+            };
+            for link in &parsed.links {
+                if let Some(target) = self.resolve(src, &link.target) {
+                    acc.entry(target).or_default().insert(src.clone());
+                }
             }
         }
-        out.into_iter().collect()
+        acc.into_iter()
+            .map(|(target, sources)| (target, sources.into_iter().collect()))
+            .collect()
     }
 
     /// Raw targets of `id` that resolve to `None` (embeds included),
@@ -844,5 +1164,118 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    // -- rewrite_links (Wave 2B) -------------------------------------------
+
+    #[test]
+    fn rewrite_path_wikilink() {
+        let old_id = "folder/old.md".to_string();
+        let new_id = "folder/new.md".to_string();
+        assert_eq!(
+            rewrite_links(
+                "See [[folder/old]] and [[folder/old.md]] plus [[other]]",
+                &old_id,
+                &new_id
+            ),
+            "See [[folder/new]] and [[folder/new]] plus [[other]]"
+        );
+    }
+
+    #[test]
+    fn rewrite_stem_wikilink_alias_and_heading_preserved() {
+        let old_id = "folder/old.md".to_string();
+        let new_id = "folder/new.md".to_string();
+        assert_eq!(
+            rewrite_links(
+                "[[old]] [[old|Alias]] [[old#Sec|Alias]] [[#Self]] [[ old | Spaced Alias ]]",
+                &old_id,
+                &new_id
+            ),
+            "[[new]] [[new|Alias]] [[new#Sec|Alias]] [[#Self]] [[ new | Spaced Alias ]]"
+        );
+    }
+
+    #[test]
+    fn rewrite_embed_preserved() {
+        let old_id = "folder/old.md".to_string();
+        let new_id = "folder/new.md".to_string();
+        assert_eq!(
+            rewrite_links("![[folder/old]] ![[old#H]]", &old_id, &new_id),
+            "![[folder/new]] ![[new#H]]"
+        );
+    }
+
+    #[test]
+    fn rewrite_markdown_link_md_suffix_preserved() {
+        let old_id = "folder/old.md".to_string();
+        let new_id = "folder/new.md".to_string();
+        assert_eq!(
+            rewrite_links(
+                "[Text](folder/old.md) [Text](folder/old.md#Sec) [Text](old.md) [Text](folder/old) [Web](https://example.com/folder/old.md)",
+                &old_id,
+                &new_id
+            ),
+            "[Text](folder/new.md) [Text](folder/new.md#Sec) [Text](new.md) [Text](folder/new) [Web](https://example.com/folder/old.md)"
+        );
+    }
+
+    #[test]
+    fn rewrite_nonmatching_untouched() {
+        let old_id = "folder/old.md".to_string();
+        let new_id = "folder/new.md".to_string();
+        let text = "[[other]] [[folder/other]] [x](other.md) plain old [[oldish]] [[#H]]";
+        assert_eq!(rewrite_links(text, &old_id, &new_id), text);
+    }
+
+    #[test]
+    fn rewrite_skips_fence_and_inline_code() {
+        let old_id = "folder/old.md".to_string();
+        let new_id = "folder/new.md".to_string();
+        let text = "[[folder/old]] `[[folder/old]]`\n```\n[[folder/old]] [x](folder/old.md)\n```\n[[folder/old]]";
+        let expected = "[[folder/new]] `[[folder/old]]`\n```\n[[folder/old]] [x](folder/old.md)\n```\n[[folder/new]]";
+        assert_eq!(rewrite_links(text, &old_id, &new_id), expected);
+    }
+
+    #[test]
+    fn rewrite_rename_to_different_folder() {
+        let old_id = "a/old.md".to_string();
+        let new_id = "b/new.md".to_string();
+        // Path form takes the new path; stem form takes only the new stem.
+        assert_eq!(
+            rewrite_links(
+                "[[a/old]] [[old]] [t](a/old.md) [t](old.md) [t](a/old) [t](old)",
+                &old_id,
+                &new_id
+            ),
+            "[[b/new]] [[new]] [t](b/new.md) [t](new.md) [t](b/new) [t](new)"
+        );
+    }
+
+    // -- backlinks cache (Wave 2B) ------------------------------------------
+
+    #[test]
+    fn backlinks_cache_invalidated_on_upsert() {
+        let mut idx = Index::default();
+        idx.upsert(&"a.md".to_string(), &parse_note("[[b]]"));
+        idx.upsert(&"b.md".to_string(), &parse_note(""));
+        idx.upsert(&"c.md".to_string(), &parse_note(""));
+        assert_eq!(idx.backlinks(&"b.md".to_string()), vec!["a.md".to_string()]);
+        // Second call is served from the cache built above.
+        assert_eq!(idx.backlinks(&"b.md".to_string()), vec!["a.md".to_string()]);
+        // Upsert must invalidate without any manual cache handling.
+        idx.upsert(&"a.md".to_string(), &parse_note("[[c]]"));
+        assert!(idx.backlinks(&"b.md".to_string()).is_empty());
+        assert_eq!(idx.backlinks(&"c.md".to_string()), vec!["a.md".to_string()]);
+    }
+
+    #[test]
+    fn backlinks_cache_invalidated_on_register() {
+        let mut idx = Index::default();
+        idx.upsert(&"a.md".to_string(), &parse_note("[[b]]"));
+        // `b` is not registered yet, so the link does not resolve (cache built).
+        assert!(idx.backlinks(&"b.md".to_string()).is_empty());
+        idx.register(&"b.md".to_string());
+        assert_eq!(idx.backlinks(&"b.md".to_string()), vec!["a.md".to_string()]);
     }
 }

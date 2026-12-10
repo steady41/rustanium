@@ -13,3 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 iced.workspace = true
+vault-core = { path = "../vault-core" }
+markdown-index = { path = "../markdown-index" }
+editor-preview = { path = "../editor-preview" }
+graph-view = { path = "../graph-view" }
+switcher = { path = "../switcher" }

@@ -101,7 +101,8 @@ Deviations from the contract text (all type-identical, no name changes):
   symlinked files are included if `.md`. `title` = file stem only —
   **frontmatter parsing is not done** (another agent's job). Sorted by `id`.
   `modified` falls back to `UNIX_EPOCH` if metadata fails.
-- Traversal guard (`load`/`save`/`create` via private `resolve`): rejects
+- Traversal guard (`load`/`save`/`create`/`rename`/`delete`/`create_unique`
+  via private `resolve`): rejects
   empty ids, absolute ids (`/…`, `\…`, `C:…`, `RootDir`/`Prefix` components),
   and **any** `..` segment split on both `/` and `\` (so `a/../b.md` is
   rejected even though it would stay inside — deliberately strict), with
@@ -169,3 +170,51 @@ Deviations from the contract text (all type-identical, no name changes):
   attempted.
 - Error kinds beyond the spec'd ones (`NotFound`, `AlreadyExists`,
   `InvalidInput`, permission errors) propagate from the OS as-is.
+
+## Wave 2b additions
+
+Added `rename`, `delete`, and `create_unique` to `Vault` (existing API and
+the original 6 tests unchanged). Exact signatures (`io` = `std::io`, as
+above):
+
+```rust
+pub fn rename(&self, id: &NoteId, new_id: &NoteId) -> io::Result<()>
+pub fn delete(&self, id: &NoteId) -> io::Result<()>
+pub fn create_unique(&self, want_id: &NoteId) -> io::Result<NoteId>
+```
+
+Behavior:
+
+- `rename`: traversal guard on both ids via `resolve`; source existence is
+  checked with `fs::metadata` first (`NotFound` propagates), then target
+  existence via `symlink_metadata` (`AlreadyExists`, never overwrites),
+  target parent dirs are created, then `fs::rename`. **Self-rename choice:
+  renaming onto the same resolved path (e.g. `"a.md"` → `"./a.md"`) is a
+  no-op returning `Ok(())`** — after the source-existence check, so a missing
+  source renamed onto itself still yields `NotFound`.
+- `delete`: traversal guard, then `fs::remove_file`; errors propagate.
+- `create_unique`: resolves `want_id`, creates parent dirs, then tries
+  `create_new` on the name itself, then `" 2"`, `" 3"`, … inserted before
+  the `.md` extension (case-insensitive match, original extension case
+  preserved) or appended at the end when there is no `.md` extension. At
+  most 1000 candidates (unsuffixed + suffixes 2–1000), then `AlreadyExists`.
+  Returns the actual `NoteId` built from the final relative path,
+  slash-joined via the existing `relative_id` helper (so `./` in the input
+  is normalized away). The created file is empty.
+
+New tests appended to `tests/vault.rs` (9; 15 integration tests total):
+
+- `rename_moves_content_and_scan_uses_new_id`
+- `rename_onto_existing_target_errors_and_leaves_both_unchanged`
+- `rename_onto_itself_is_noop_ok`
+- `rename_with_traversal_ids_is_rejected`
+- `rename_missing_source_is_not_found`
+- `delete_removes_file_and_missing_delete_errors`
+- `create_unique_numbers_untitled_notes` (`Untitled.md` → `Untitled 2.md` → `Untitled 3.md`)
+- `create_unique_in_subfolder_creates_dirs_and_returns_slash_path`
+- `create_unique_without_md_extension_appends_at_end`
+
+Not run locally in this stage (laptop constraint: no cargo commands);
+integrator/CI to run `cargo test`. Added limit: `rename`'s
+check-then-rename is not atomic against a concurrent writer racing the same
+target path (inherent to plain `fs::rename` on Unix).

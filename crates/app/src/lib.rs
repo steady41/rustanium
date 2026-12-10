@@ -1,79 +1,685 @@
-//! Rustanium app shell: top bar / left files / center pane grid /
-//! right inspector / status bar. Placeholders only — no real editor, vault,
-//! search, or sync yet (wave 2b wires those in).
+//! Rustanium app shell: top bar / left files / center pane /
+//! right inspector / status bar, wired to a real local vault.
+//!
+//! Wave 2B stage A: vault resolution + seeding, index build, polling
+//! reindex, file tree, highlighted text editor with autosave,
+//! preview mode, quick-switcher search, graph center mode. MVP limits
+//! (polling reindex, no dialogs, graph node click does not open) are
+//! listed in WAVE2B_STAGE_A.md.
+
+use std::collections::HashSet;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use editor_preview::{
+    preview_view, render_preview, to_format, MarkdownHighlighter, MarkdownSettings, PreviewBlock,
+};
+use graph_view::{ForceLayout, GraphData, GraphEvent, GraphNode, Viewport};
+use iced::keyboard::{self, key::Named, Key};
+use iced::widget::{button, column, container, pane_grid, row, scrollable, text, text_editor, text_input};
+use iced::{Alignment, Element, Fill, Subscription, Task, Theme};
+use markdown_index::{parse_note, Index};
+use switcher::{rank, Candidate, PaletteState, RecentNotes};
+use vault_core::{Vault, VaultEvent};
+
+mod graph_adapter;
 
 // Tokens include the reserved light palette, unused until a theme toggle lands.
 #[allow(dead_code)]
 pub mod theme;
 
-use iced::keyboard::{self, Key};
-use iced::widget::{button, column, container, pane_grid, row, scrollable, text, text_input};
-use iced::{Alignment, Element, Fill, Subscription, Task, Theme};
-
 use theme::{
-    SPACE_12, SPACE_16, SPACE_24, SPACE_4, SPACE_8, SURFACE_CANVAS, SURFACE_SIDEBAR, TEXT_MUTED,
-    TEXT_PRIMARY,
+    ACCENT, SPACE_12, SPACE_16, SPACE_24, SPACE_4, SPACE_8, SURFACE_CANVAS, SURFACE_SIDEBAR,
+    TEXT_MUTED, TEXT_PRIMARY,
 };
 
 const LEFT_WIDTH: f32 = 240.0;
 const RIGHT_WIDTH: f32 = 260.0;
+const SEARCH_ID: iced::widget::Id = iced::widget::Id::new("rustanium-search");
+const GRAPH_MIN_SCALE: f32 = 0.05;
+const GRAPH_MAX_SCALE: f32 = 8.0;
+const SEARCH_MAX_RESULTS: usize = 8;
 
-/// Static sample file tree (placeholder until the vault layer lands).
-const FILES: [&str; 6] = [
-    "Inbox.md",
-    "Projects / app-shell plan.md",
-    "Projects / release checklist.md",
-    "People / Ada.md",
-    "Reading / paper notes.md",
-    "Archive / 2025 retro.md",
-];
+const WELCOME_MD: &str = "\
+# Welcome to Rustanium
 
-const EDITOR_PLACEHOLDER: &str = "Untitled note\n\
-\n\
-This pane is a placeholder. The real editor will be dropped in here.\n\
-Selection, splitting and resizing are already wired through pane_grid;\n\
-there is just one pane for now, so there is nothing to split yet.\n\
-\n\
-- Ctrl+B toggles the file sidebar\n\
-- Ctrl+Shift+B toggles the inspector\n";
+Welcome! This is your local vault. Start with
+[[Getting Started]], then edit this note — changes save
+automatically after a short pause, and your edits are
+picked up by the backlinks and tags panels on the right.
 
-/// Application state. Kept flat on purpose: later agents add fields here
-/// (vault path, editor state, link graph) instead of nesting screens.
+## Things to try
+
+- Ctrl+B toggles the file sidebar
+- Ctrl+Shift+B toggles the inspector
+- Ctrl+E switches between editor and preview
+- Ctrl+O jumps to search (type to filter, arrows + Enter to open)
+
+#welcome #guide
+";
+
+const GETTING_STARTED_MD: &str = "\
+# Getting Started
+
+This is the second sample note. Link back to [[Welcome]]
+with a wikilink, or with a plain markdown link
+[Welcome](Welcome.md).
+
+## Editing
+
+- Headings like this one appear in the Outline panel
+- #tags you write appear in the Tags panel
+- The Graph button in the pane header shows the note graph
+
+#guide
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CenterMode {
+    Editor,
+    Preview,
+    Graph,
+}
+
+/// Application state. Flat by design; later waves add fields here.
 pub struct App {
     pub show_left: bool,
     pub show_right: bool,
     pub panes: pane_grid::State<()>,
-    pub selected_file: usize,
+    // Vault + index.
+    pub vault: Option<Vault>,
+    pub vault_path: PathBuf,
+    pub vault_rx: Option<Receiver<VaultEvent>>,
+    /// Keeps the notify watcher alive. Boxed as `dyn Any` because
+    /// vault-core returns `notify::RecommendedWatcher` without
+    /// re-exporting the type (adapter assumption, see report).
+    pub watcher: Option<Box<dyn std::any::Any + Send>>,
+    pub files: Vec<String>,
+    pub index: Index,
+    pub collapsed: HashSet<String>,
+    pub status: String,
+    // Editor.
+    pub current_id: Option<String>,
+    pub content: text_editor::Content,
+    pub dirty: bool,
+    pub last_edit: Option<Instant>,
+    pub external_changed: bool,
+    pub preview_blocks: Vec<PreviewBlock>,
+    pub current_headings: Vec<String>,
+    // Quick switcher.
     pub search_query: String,
+    pub search_focused: bool,
+    pub palette: PaletteState,
+    pub search_results: Vec<String>,
+    pub recent: RecentNotes,
+    // Center pane mode + graph.
+    pub center: CenterMode,
+    pub graph_data: Option<GraphData>,
+    pub graph_layout: Option<ForceLayout>,
+    pub graph_degrees: Vec<usize>,
+    pub graph_viewport: Viewport,
+    pub graph_dirty: bool,
+    pub graph_drag_idx: Option<usize>,
+    pub graph_drag_world: (f32, f32),
+    pub graph_pan_last: Option<(f32, f32)>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     ToggleLeft,
     ToggleRight,
-    SelectFile(usize),
+    TogglePreview,
+    ShowEditor,
+    ShowGraph,
+    FocusSearch,
     SearchChanged(String),
+    MoveSearchUp,
+    MoveSearchDown,
+    OpenSearchSelected,
+    ClearSearch,
+    OpenFile(String),
+    ToggleFolder(String),
+    OpenTag(String),
+    CreateNote,
+    RenameCurrent,
+    DeleteCurrent,
+    EditorAction(text_editor::Action),
+    PollVault,
+    AutosaveTick,
+    Graph(GraphEvent),
     PaneDragged(pane_grid::DragEvent),
     PaneResized(pane_grid::ResizeEvent),
 }
 
-pub fn new() -> App {
-    let (panes, _first_pane) = pane_grid::State::new(());
-    App {
-        show_left: true,
-        show_right: true,
-        panes,
-        selected_file: 0,
-        search_query: String::new(),
+impl From<GraphEvent> for Message {
+    fn from(event: GraphEvent) -> Self {
+        Message::Graph(event)
     }
 }
 
+pub fn new() -> App {
+    let vault_path = resolve_vault_path();
+    let mut seed_error: Option<String> = None;
+    if let Err(e) = seed_vault(&vault_path) {
+        seed_error = Some(format!("vault setup failed: {e}"));
+    }
+
+    let mut vault: Option<Vault> = None;
+    let mut vault_rx: Option<Receiver<VaultEvent>> = None;
+    let mut watcher: Option<Box<dyn std::any::Any + Send>> = None;
+    let mut vault_error: Option<String> = None;
+    match Vault::open(&vault_path) {
+        Ok(v) => {
+            let (tx, rx) = mpsc::channel();
+            match vault_core::watch(v.clone(), tx) {
+                Ok(w) => {
+                    watcher = Some(Box::new(w) as Box<dyn std::any::Any + Send>);
+                    vault_rx = Some(rx);
+                }
+                Err(e) => vault_error = Some(format!("file watching failed: {e}")),
+            }
+            vault = Some(v);
+        }
+        Err(e) => vault_error = Some(format!("could not open vault: {e}")),
+    }
+
+    let (panes, _first_pane) = pane_grid::State::new(());
+    let mut app = App {
+        show_left: true,
+        show_right: true,
+        panes,
+        vault,
+        vault_path,
+        vault_rx,
+        watcher,
+        files: Vec::new(),
+        index: Index::default(),
+        collapsed: HashSet::new(),
+        status: seed_error.or(vault_error).unwrap_or_default(),
+        current_id: None,
+        content: text_editor::Content::new(),
+        dirty: false,
+        last_edit: None,
+        external_changed: false,
+        preview_blocks: Vec::new(),
+        current_headings: Vec::new(),
+        search_query: String::new(),
+        search_focused: false,
+        palette: PaletteState::new(),
+        search_results: Vec::new(),
+        recent: RecentNotes::new(),
+        center: CenterMode::Editor,
+        graph_data: None,
+        graph_layout: None,
+        graph_degrees: Vec::new(),
+        graph_viewport: Viewport {
+            scale: 1.0,
+            offset: (0.0, 0.0),
+        },
+        graph_dirty: true,
+        graph_drag_idx: None,
+        graph_drag_world: (0.0, 0.0),
+        graph_pan_last: None,
+    };
+
+    reindex(&mut app);
+    let first = if app.files.iter().any(|id| id == "Welcome.md") {
+        Some("Welcome.md".to_string())
+    } else {
+        app.files.first().cloned()
+    };
+    if let Some(id) = first {
+        open_note(&mut app, &id);
+    }
+    rebuild_search(&mut app);
+    app
+}
+
+// ---------------------------------------------------------------------------
+// Vault resolution, seeding, indexing
+// ---------------------------------------------------------------------------
+
+fn resolve_vault_path() -> PathBuf {
+    if let Some(arg) = env::args().nth(1) {
+        if !arg.is_empty() {
+            return PathBuf::from(arg);
+        }
+    }
+    if let Ok(dir) = env::var("RUSTANIUM_VAULT") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    Path::new(&home).join("Documents").join("RustaniumVault")
+}
+
+/// Create the vault dir if needed and seed the two sample notes
+/// (each only when missing, so re-runs never overwrite user edits).
+fn seed_vault(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    let welcome = path.join("Welcome.md");
+    if !welcome.exists() {
+        std::fs::write(&welcome, WELCOME_MD)?;
+    }
+    let getting_started = path.join("Getting Started.md");
+    if !getting_started.exists() {
+        std::fs::write(&getting_started, GETTING_STARTED_MD)?;
+    }
+    Ok(())
+}
+
+/// Full rescan + reparse. MVP limit: rebuilt wholesale on any vault
+/// event (see PollVault), not incrementally.
+fn reindex(app: &mut App) {
+    let Some(vault) = app.vault.clone() else {
+        return;
+    };
+    match vault.scan() {
+        Ok(infos) => {
+            app.files = infos.iter().map(|info| info.id.clone()).collect();
+            app.files.sort();
+            app.index = Index::default();
+            for id in &app.files {
+                match vault.load(id) {
+                    Ok(text) => {
+                        let parsed = parse_note(&text);
+                        app.index.upsert(id, &parsed);
+                    }
+                    Err(_) => app.index.register(id),
+                }
+            }
+            app.graph_dirty = true;
+        }
+        Err(e) => app.status = format!("scan failed: {e}"),
+    }
+}
+
+fn file_label(id: &str) -> String {
+    id.rsplit('/').next().unwrap_or(id).to_string()
+}
+
+fn renamed_id(old: &str) -> String {
+    let path = Path::new(old);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| old.to_string());
+    let renamed = format!("{stem} renamed.md");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            format!("{}/{}", parent.to_string_lossy().replace('\\', "/"), renamed)
+        }
+        _ => renamed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Editor helpers
+// ---------------------------------------------------------------------------
+
+fn refresh_derived(app: &mut App) {
+    let text = app.content.text();
+    app.preview_blocks = render_preview(&text);
+    app.current_headings = parse_note(&text).headings;
+}
+
+fn save_current(app: &mut App) -> bool {
+    let (Some(vault), Some(id)) = (app.vault.clone(), app.current_id.clone()) else {
+        return false;
+    };
+    match vault.save(&id, &app.content.text()) {
+        Ok(()) => {
+            app.dirty = false;
+            app.external_changed = false;
+            app.status = format!("saved {id}");
+            true
+        }
+        Err(e) => {
+            app.status = format!("save failed: {e}");
+            false
+        }
+    }
+}
+
+/// Save a dirty current note first (aborting the switch if that
+/// fails), then load `id` into the editor.
+fn open_note(app: &mut App, id: &str) -> bool {
+    if app.dirty && !save_current(app) {
+        return false;
+    }
+    let Some(vault) = app.vault.clone() else {
+        return false;
+    };
+    match vault.load(&id.to_string()) {
+        Ok(text) => {
+            app.current_id = Some(id.to_string());
+            app.content = text_editor::Content::with_text(&text);
+            app.dirty = false;
+            app.external_changed = false;
+            app.recent.touch(id.to_string());
+            refresh_derived(app);
+            app.status = format!("opened {id}");
+            true
+        }
+        Err(e) => {
+            app.status = format!("could not open {id}: {e}");
+            false
+        }
+    }
+}
+
+fn clear_search(app: &mut App) {
+    app.search_query.clear();
+    app.search_focused = false;
+    rebuild_search(app);
+}
+
+/// Recompute dropdown rows: recency-ordered for an empty query,
+/// fuzzy-ranked (switcher::rank, max 8) otherwise.
+fn rebuild_search(app: &mut App) {
+    let mut ids: Vec<String> = Vec::new();
+    if app.search_query.trim().is_empty() {
+        let mut seen: HashSet<String> = HashSet::new();
+        for id in app.recent.list() {
+            if app.files.contains(&id) && seen.insert(id.clone()) {
+                ids.push(id);
+            }
+        }
+        for id in &app.files {
+            if seen.insert(id.clone()) {
+                ids.push(id.clone());
+            }
+        }
+    } else {
+        let candidates: Vec<Candidate> = app
+            .files
+            .iter()
+            .map(|id| Candidate {
+                id: id.clone(),
+                title: file_label(id),
+                path: id.clone(),
+            })
+            .collect();
+        for scored in rank(&app.search_query, &candidates) {
+            ids.push(scored.item.id);
+        }
+    }
+    ids.truncate(SEARCH_MAX_RESULTS);
+    let count = ids.len();
+    app.palette.set_query(app.search_query.clone(), count);
+    app.search_results = ids;
+}
+
+fn build_graph(app: &mut App) {
+    let mut index_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut nodes: Vec<GraphNode> = Vec::new();
+    for (i, id) in app.files.iter().enumerate() {
+        index_of.insert(id.clone(), i);
+        nodes.push(GraphNode::new(id.clone(), file_label(id)));
+    }
+    let mut edge_set: HashSet<(usize, usize)> = HashSet::new();
+    for (i, id) in app.files.iter().enumerate() {
+        for target in app.index.outgoing(id) {
+            if let Some(&j) = index_of.get(&target) {
+                if i != j {
+                    edge_set.insert((i.min(j), i.max(j)));
+                }
+            }
+        }
+    }
+    let mut edges: Vec<(usize, usize)> = edge_set.into_iter().collect();
+    edges.sort_unstable();
+    let data = GraphData::new(nodes, edges);
+    let degrees = data.degrees();
+    let layout = ForceLayout::new(&data);
+    let viewport = graph_adapter::fit(layout.positions());
+    app.graph_data = Some(data);
+    app.graph_layout = Some(layout);
+    app.graph_degrees = degrees;
+    app.graph_viewport = viewport;
+    app.graph_dirty = false;
+    app.graph_drag_idx = None;
+    app.graph_pan_last = None;
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
 pub fn update(app: &mut App, message: Message) -> Task<Message> {
+    let mut task = Task::none();
     match message {
         Message::ToggleLeft => app.show_left = !app.show_left,
         Message::ToggleRight => app.show_right = !app.show_right,
-        Message::SelectFile(index) => app.selected_file = index,
-        Message::SearchChanged(query) => app.search_query = query,
+        Message::TogglePreview => {
+            app.center = match app.center {
+                CenterMode::Editor => CenterMode::Preview,
+                CenterMode::Preview | CenterMode::Graph => CenterMode::Editor,
+            };
+        }
+        Message::ShowEditor => app.center = CenterMode::Editor,
+        Message::ShowGraph => {
+            app.center = if app.center == CenterMode::Graph {
+                CenterMode::Editor
+            } else {
+                CenterMode::Graph
+            };
+            if app.center == CenterMode::Graph && (app.graph_data.is_none() || app.graph_dirty) {
+                build_graph(app);
+            }
+        }
+        Message::FocusSearch => {
+            app.search_focused = true;
+            task = iced::widget::operation::focus(SEARCH_ID);
+        }
+        Message::SearchChanged(query) => {
+            app.search_query = query;
+            app.search_focused = true;
+            rebuild_search(app);
+        }
+        Message::MoveSearchUp => {
+            let count = app.search_results.len();
+            app.palette.move_up(count);
+        }
+        Message::MoveSearchDown => {
+            let count = app.search_results.len();
+            app.palette.move_down(count);
+        }
+        Message::OpenSearchSelected => {
+            let picked = app
+                .search_results
+                .get(app.palette.selected())
+                .cloned()
+                .or_else(|| app.search_results.first().cloned());
+            if let Some(id) = picked {
+                if open_note(app, &id) {
+                    clear_search(app);
+                }
+            }
+        }
+        Message::ClearSearch => clear_search(app),
+        Message::OpenFile(id) => {
+            if open_note(app, &id) {
+                clear_search(app);
+            }
+        }
+        Message::ToggleFolder(path) => {
+            if !app.collapsed.swap_remove(&path) {
+                app.collapsed.insert(path);
+            }
+        }
+        Message::OpenTag(tag) => {
+            app.search_query = tag;
+            app.search_focused = true;
+            rebuild_search(app);
+        }
+        Message::CreateNote => {
+            if let Some(vault) = app.vault.clone() {
+                let want = "Untitled.md".to_string();
+                match vault.create_unique(&want) {
+                    Ok(id) => {
+                        reindex(app);
+                        if open_note(app, &id) {
+                            clear_search(app);
+                        }
+                    }
+                    Err(e) => app.status = format!("create failed: {e}"),
+                }
+            }
+        }
+        Message::RenameCurrent => {
+            if app.dirty && !save_current(app) {
+                // Aborted: renaming would strand unsaved edits.
+            } else if let (Some(vault), Some(old)) = (app.vault.clone(), app.current_id.clone()) {
+                let new_id = renamed_id(&old);
+                match vault.rename(&old, &new_id) {
+                    Ok(()) => {
+                        let ids = app.files.clone();
+                        for id in &ids {
+                            if *id != old {
+                                if let Ok(text) = vault.load(id) {
+                                    let rewritten =
+                                        markdown_index::rewrite_links(&text, &old, &new_id);
+                                    if rewritten != text {
+                                        let _ = vault.save(id, &rewritten);
+                                    }
+                                }
+                            }
+                        }
+                        reindex(app);
+                        app.current_id = Some(new_id.clone());
+                        if let Ok(text) = vault.load(&new_id) {
+                            app.content = text_editor::Content::with_text(&text);
+                            app.dirty = false;
+                            app.external_changed = false;
+                            refresh_derived(app);
+                        }
+                        rebuild_search(app);
+                        app.status = format!("renamed {old} -> {new_id}");
+                    }
+                    Err(e) => app.status = format!("rename failed: {e}"),
+                }
+            }
+        }
+        Message::DeleteCurrent => {
+            if let (Some(vault), Some(id)) = (app.vault.clone(), app.current_id.clone()) {
+                match vault.delete(&id) {
+                    Ok(()) => {
+                        reindex(app);
+                        app.current_id = None;
+                        app.content = text_editor::Content::new();
+                        app.dirty = false;
+                        app.last_edit = None;
+                        app.external_changed = false;
+                        refresh_derived(app);
+                        rebuild_search(app);
+                        app.status = format!("deleted {id}");
+                    }
+                    Err(e) => app.status = format!("delete failed: {e}"),
+                }
+            }
+        }
+        Message::EditorAction(action) => {
+            let before = app.content.text();
+            app.content.perform(action);
+            let after = app.content.text();
+            if before != after {
+                app.dirty = true;
+                app.last_edit = Some(Instant::now());
+                refresh_derived(app);
+            }
+        }
+        Message::AutosaveTick => {
+            let due = app
+                .last_edit
+                .map(|t| t.elapsed() > Duration::from_millis(600))
+                .unwrap_or(true);
+            if app.dirty && due {
+                save_current(app);
+            }
+        }
+        Message::PollVault => {
+            let mut drained = 0usize;
+            if let Some(rx) = &app.vault_rx {
+                while rx.try_recv().is_ok() {
+                    drained += 1;
+                }
+            }
+            if drained > 0 {
+                reindex(app);
+                if let (Some(vault), Some(current)) =
+                    (app.vault.clone(), app.current_id.clone())
+                {
+                    if app.files.contains(&current) {
+                        if let Ok(text) = vault.load(&current) {
+                            if text != app.content.text() {
+                                if app.dirty {
+                                    app.external_changed = true;
+                                    app.status =
+                                        format!("{current} changed on disk - kept your edits");
+                                } else {
+                                    app.content = text_editor::Content::with_text(&text);
+                                    refresh_derived(app);
+                                    app.status = format!("reloaded {current} from disk");
+                                }
+                            }
+                        }
+                    } else {
+                        app.current_id = None;
+                        app.content = text_editor::Content::new();
+                        app.dirty = false;
+                        app.last_edit = None;
+                        app.external_changed = false;
+                        refresh_derived(app);
+                        app.status = format!("{current} was deleted on disk");
+                    }
+                }
+                rebuild_search(app);
+            }
+        }
+        Message::Graph(event) => match event {
+            GraphEvent::Tick => {
+                let dragging = app.graph_drag_idx;
+                let world = app.graph_drag_world;
+                if let (Some(data), Some(layout)) = (&app.graph_data, &mut app.graph_layout) {
+                    layout.tick(data);
+                    // Pin the dragged node so ticks don't fight the pointer.
+                    if let Some(idx) = dragging {
+                        layout.set_position(idx, world);
+                    }
+                }
+            }
+            GraphEvent::DragNode { idx, pos } => {
+                let world = app.graph_viewport.to_world(pos);
+                app.graph_drag_idx = Some(idx);
+                app.graph_drag_world = world;
+                if let Some(layout) = &mut app.graph_layout {
+                    layout.set_position(idx, world);
+                }
+            }
+            GraphEvent::DragEnd => app.graph_drag_idx = None,
+            GraphEvent::PanStart { pos } => app.graph_pan_last = Some(pos),
+            GraphEvent::Pan { pos } => {
+                if let Some(last) = app.graph_pan_last {
+                    app.graph_viewport.offset.0 += pos.0 - last.0;
+                    app.graph_viewport.offset.1 += pos.1 - last.1;
+                }
+                app.graph_pan_last = Some(pos);
+            }
+            GraphEvent::PanEnd => app.graph_pan_last = None,
+            GraphEvent::Zoom { delta, cursor } => {
+                let vp = &mut app.graph_viewport;
+                let world = vp.to_world(cursor);
+                vp.scale = (vp.scale * delta).clamp(GRAPH_MIN_SCALE, GRAPH_MAX_SCALE);
+                vp.offset = (
+                    cursor.0 - world.0 * vp.scale,
+                    cursor.1 - world.1 * vp.scale,
+                );
+            }
+        },
         Message::PaneDragged(pane_grid::DragEvent::Dropped { pane, target, .. }) => {
             if let pane_grid::Target::Pane(other, _) = target {
                 if pane != other {
@@ -84,33 +690,86 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::PaneDragged(_) => {}
         Message::PaneResized(event) => app.panes.resize(event.split, event.ratio),
     }
-    Task::none()
+    task
 }
 
-/// Ctrl+B toggles the left sidebar, Ctrl+Shift+B the right inspector.
-/// No timer subscription: the app only redraws on real events.
-pub fn subscription(_app: &App) -> Subscription<Message> {
-    keyboard::listen().filter_map(|event| match event {
-        keyboard::Event::KeyPressed {
-            key,
-            modifiers,
-            repeat: false,
-            ..
-        } if modifiers.control() => match key.as_ref() {
-            Key::Character(c) if c.eq_ignore_ascii_case("b") => Some(if modifiers.shift() {
-                Message::ToggleRight
-            } else {
-                Message::ToggleLeft
-            }),
+/// Ctrl+B / Ctrl+Shift+B toggles, Ctrl+E preview, Ctrl+O search focus.
+/// PollVault every 500ms while a vault is open; AutosaveTick every
+/// 200ms while dirty; graph Tick every 16ms only while the graph is
+/// visible and unsettled (mirrors E's demo gating, plus drag/pan
+/// activity keeps it alive through the layout being unsettled).
+pub fn subscription(app: &App) -> Subscription<Message> {
+    let search_active = app.search_focused && !app.search_query.is_empty();
+    let mut subs: Vec<Subscription<Message>> = vec![keyboard::listen().filter_map(move |event| {
+        match event {
+            keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat: false,
+                ..
+            } => {
+                if modifiers.control() {
+                    if let Key::Character(c) = key.as_ref() {
+                        if c.eq_ignore_ascii_case("b") {
+                            return Some(if modifiers.shift() {
+                                Message::ToggleRight
+                            } else {
+                                Message::ToggleLeft
+                            });
+                        }
+                        if c.eq_ignore_ascii_case("e") && !modifiers.shift() {
+                            return Some(Message::TogglePreview);
+                        }
+                        if c.eq_ignore_ascii_case("o") && !modifiers.shift() {
+                            return Some(Message::FocusSearch);
+                        }
+                    }
+                    return None;
+                }
+                if search_active {
+                    if let Key::Named(named) = key.as_ref() {
+                        return match named {
+                            Named::ArrowUp => Some(Message::MoveSearchUp),
+                            Named::ArrowDown => Some(Message::MoveSearchDown),
+                            Named::Escape => Some(Message::ClearSearch),
+                            _ => None,
+                        };
+                    }
+                }
+                None
+            }
             _ => None,
-        },
-        _ => None,
-    })
+        }
+    })];
+
+    if app.vault.is_some() {
+        subs.push(iced::time::every(Duration::from_millis(500)).map(|_| Message::PollVault));
+    }
+    if app.dirty {
+        subs.push(iced::time::every(Duration::from_millis(200)).map(|_| Message::AutosaveTick));
+    }
+    let graph_running = app.center == CenterMode::Graph
+        && app
+            .graph_layout
+            .as_ref()
+            .map(|layout| !layout.settled())
+            .unwrap_or(false);
+    if graph_running {
+        subs.push(
+            iced::time::every(Duration::from_millis(16))
+                .map(|_| Message::Graph(GraphEvent::Tick)),
+        );
+    }
+    Subscription::batch(subs)
 }
 
 pub fn theme(_app: &App) -> Theme {
     theme::dark_theme()
 }
+
+// ---------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let mut middle = row![].height(Fill).spacing(0);
@@ -119,31 +778,37 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
     middle = middle.push(center_pane(app));
     if app.show_right {
-        middle = middle.push(right_inspector());
+        middle = middle.push(right_inspector(app));
     }
 
-    column![top_bar(app), middle, status_bar()]
+    column![top_bar(app), middle, status_bar(app)]
         .height(Fill)
         .into()
 }
 
-fn top_bar(app: &App) -> Element<'_, Message> {
-    let toggle = |label: &'static str, selected: bool, msg: Message| {
-        button(text(label).size(13))
-            .style(theme::nav_button_style(selected))
-            .padding([SPACE_4, SPACE_8])
-            .on_press(msg)
-    };
+fn ghost_button<'a>(
+    label: impl Into<String>,
+    selected: bool,
+    on_press: Option<Message>,
+) -> iced::widget::Button<'a, Message> {
+    button(text(label.into()).size(13))
+        .style(theme::nav_button_style(selected))
+        .padding([SPACE_4, SPACE_8])
+        .on_press_maybe(on_press)
+}
 
+fn top_bar(app: &App) -> Element<'_, Message> {
     row![
-        toggle("Files", app.show_left, Message::ToggleLeft),
+        ghost_button("Files", app.show_left, Some(Message::ToggleLeft)),
         text("Rustanium").size(14).color(TEXT_PRIMARY),
         text_input("Search notes…", &app.search_query)
+            .id(SEARCH_ID)
             .on_input(Message::SearchChanged)
+            .on_submit(Message::OpenSearchSelected)
             .style(theme::search_style)
             .padding([SPACE_4, SPACE_12])
             .width(Fill),
-        toggle("Inspector", app.show_right, Message::ToggleRight),
+        ghost_button("Inspector", app.show_right, Some(Message::ToggleRight)),
     ]
     .align_y(Alignment::Center)
     .spacing(SPACE_12)
@@ -152,47 +817,209 @@ fn top_bar(app: &App) -> Element<'_, Message> {
     .into()
 }
 
+enum TreeRow {
+    Folder { path: String, depth: usize },
+    File { id: String, depth: usize },
+}
+
+/// Flatten sorted ids into folder/file rows honoring collapsed folders.
+fn tree_rows(app: &App) -> Vec<TreeRow> {
+    let mut rows: Vec<TreeRow> = Vec::new();
+    let mut seen_folders: HashSet<String> = HashSet::new();
+    for id in &app.files {
+        let segments: Vec<&str> = id.split('/').collect();
+        let mut prefix = String::new();
+        let mut skip = false;
+        for (depth, segment) in segments[..segments.len().saturating_sub(1)]
+            .iter()
+            .enumerate()
+        {
+            prefix = if prefix.is_empty() {
+                segment.to_string()
+            } else {
+                format!("{prefix}/{segment}")
+            };
+            if seen_folders.insert(prefix.clone()) {
+                rows.push(TreeRow::Folder {
+                    path: prefix.clone(),
+                    depth,
+                });
+            }
+            if app.collapsed.contains(&prefix) {
+                skip = true;
+                break;
+            }
+        }
+        if !skip {
+            rows.push(TreeRow::File {
+                id: id.clone(),
+                depth: segments.len().saturating_sub(1),
+            });
+        }
+    }
+    rows
+}
+
 fn left_sidebar(app: &App) -> Element<'_, Message> {
-    let mut files = column![].spacing(SPACE_4).padding([SPACE_8, SPACE_12]);
-    for (index, name) in FILES.iter().enumerate() {
-        files = files.push(
-            button(text(*name).size(13).width(Fill))
-                .width(Fill)
-                .style(theme::nav_button_style(index == app.selected_file))
-                .padding([SPACE_4, SPACE_8])
-                .on_press(Message::SelectFile(index)),
-        );
+    let mut files_col = column![].spacing(SPACE_4).padding([SPACE_8, SPACE_12]);
+    for row in tree_rows(app) {
+        match row {
+            TreeRow::Folder { path, depth } => {
+                let arrow = if app.collapsed.contains(&path) { ">" } else { "v" };
+                let label = format!(
+                    "{}{} {}",
+                    "  ".repeat(depth),
+                    arrow,
+                    file_label(&path)
+                );
+                files_col = files_col.push(
+                    ghost_button(label, false, Some(Message::ToggleFolder(path))).width(Fill),
+                );
+            }
+            TreeRow::File { id, depth } => {
+                let selected = app.current_id.as_deref() == Some(id.as_str());
+                let label = format!("{}{}", "  ".repeat(depth), file_label(&id));
+                files_col = files_col.push(
+                    button(text(label).size(13).width(Fill))
+                        .width(Fill)
+                        .style(theme::nav_button_style(selected))
+                        .padding([SPACE_4, SPACE_8])
+                        .on_press(Message::OpenFile(id)),
+                );
+            }
+        }
     }
 
-    let body = column![
-        text("Files").size(13).color(TEXT_MUTED),
-        scrollable(files).height(Fill),
-    ]
-    .spacing(SPACE_8)
-    .padding([SPACE_12, 0.0]);
+    let mut parts = column![]
+        .spacing(SPACE_8)
+        .padding([SPACE_12, 0]);
 
-    container(body)
+    // Quick-switcher dropdown at the top of the sidebar (under the topbar).
+    let show_dropdown =
+        (app.search_focused || !app.search_query.is_empty()) && !app.search_results.is_empty();
+    if show_dropdown {
+        let mut dropdown = column![text("Results").size(12).color(TEXT_MUTED)]
+            .spacing(SPACE_4)
+            .padding([0.0, SPACE_12]);
+        for (i, id) in app.search_results.iter().enumerate() {
+            let label = file_label(id);
+            let label = if label == *id {
+                label
+            } else {
+                format!("{label} ({id})")
+            };
+            dropdown = dropdown.push(
+                button(text(label).size(13).width(Fill))
+                    .width(Fill)
+                    .style(theme::nav_button_style(i == app.palette.selected()))
+                    .padding([SPACE_4, SPACE_8])
+                    .on_press(Message::OpenFile(id.clone())),
+            );
+        }
+        parts = parts.push(dropdown);
+    }
+
+    let has_current = app.current_id.is_some();
+    parts = parts
+        .push(
+            row![
+                text("Files").size(13).color(TEXT_MUTED),
+                ghost_button("+", false, Some(Message::CreateNote)),
+            ]
+            .spacing(SPACE_8)
+            .padding([0.0, SPACE_12]),
+        )
+        .push(scrollable(files_col).height(Fill))
+        .push(
+            row![
+                ghost_button(
+                    "Rename",
+                    false,
+                    has_current.then_some(Message::RenameCurrent)
+                ),
+                ghost_button(
+                    "Delete",
+                    false,
+                    has_current.then_some(Message::DeleteCurrent)
+                ),
+            ]
+            .spacing(SPACE_8)
+            .padding([0.0, SPACE_12]),
+        );
+
+    container(parts)
         .width(LEFT_WIDTH)
         .height(Fill)
         .style(|_| theme::panel(SURFACE_SIDEBAR))
         .into()
 }
 
-fn center_pane(_app: &App) -> Element<'_, Message> {
-    pane_grid(&_app.panes, |_pane, _state, _maximized| {
-        pane_grid::Content::new(
-            container(
-                text(EDITOR_PLACEHOLDER)
-                    .size(15)
-                    .color(TEXT_PRIMARY)
-                    .width(Fill),
+fn center_pane(app: &App) -> Element<'_, Message> {
+    pane_grid(&app.panes, |_pane, _state, _maximized| {
+        let title = app
+            .current_id
+            .clone()
+            .unwrap_or_else(|| "No note open".to_string());
+        let buttons = row![
+            ghost_button("Editor", app.center == CenterMode::Editor, Some(Message::ShowEditor)),
+            ghost_button(
+                "Preview",
+                app.center == CenterMode::Preview,
+                Some(Message::TogglePreview)
+            ),
+            ghost_button("Graph", app.center == CenterMode::Graph, Some(Message::ShowGraph)),
+        ]
+        .spacing(SPACE_4);
+        let title_bar = pane_grid::TitleBar::new(
+            row![text(title).size(13).color(TEXT_MUTED), buttons]
+                .spacing(SPACE_12)
+                .align_y(Alignment::Center),
+        );
+
+        let body: Element<'_, Message> = match app.center {
+            CenterMode::Graph => match (&app.graph_data, &app.graph_layout) {
+                (Some(data), Some(layout)) => graph_adapter::canvas(
+                    data,
+                    layout,
+                    &app.graph_degrees,
+                    app.graph_viewport,
+                ),
+                _ => text("No graph data — open the graph from a vault with notes")
+                    .size(14)
+                    .color(TEXT_MUTED)
+                    .into(),
+            },
+            CenterMode::Preview => {
+                if app.current_id.is_none() {
+                    text("Open a note to preview it")
+                        .size(14)
+                        .color(TEXT_MUTED)
+                        .into()
+                } else {
+                    container(scrollable(preview_view(&app.preview_blocks)).height(Fill))
+                        .padding(SPACE_24)
+                        .width(Fill)
+                        .height(Fill)
+                        .style(|_| theme::panel(SURFACE_CANVAS))
+                        .into()
+                }
+            }
+            CenterMode::Editor => container(
+                text_editor(&app.content)
+                    .placeholder("Write markdown…")
+                    .on_action(Message::EditorAction)
+                    .highlight_with::<MarkdownHighlighter>(MarkdownSettings, to_format)
+                    .width(Fill)
+                    .height(Fill),
             )
-            .padding(SPACE_24)
+            .padding(SPACE_12)
             .width(Fill)
             .height(Fill)
-            .style(|_| theme::panel(SURFACE_CANVAS)),
-        )
-        .title_bar(pane_grid::TitleBar::new(text("Untitled note").size(13)))
+            .style(|_| theme::panel(SURFACE_CANVAS))
+            .into(),
+        };
+
+        pane_grid::Content::new(body).title_bar(title_bar)
     })
     .width(Fill)
     .height(Fill)
@@ -202,12 +1029,89 @@ fn center_pane(_app: &App) -> Element<'_, Message> {
     .into()
 }
 
-fn right_inspector() -> Element<'static, Message> {
+fn section_header(title: &str) -> Element<'_, Message> {
+    text(title.to_uppercase()).size(12).color(TEXT_MUTED).into()
+}
+
+fn note_button<'a>(id: &str, selected: bool) -> iced::widget::Button<'a, Message> {
+    button(text(file_label(id)).size(13).width(Fill))
+        .width(Fill)
+        .style(theme::nav_button_style(selected))
+        .padding([SPACE_4, SPACE_8])
+        .on_press(Message::OpenFile(id.to_string()))
+}
+
+fn right_inspector(app: &App) -> Element<'_, Message> {
+    let current = app.current_id.clone();
+
+    let backlinks: Vec<String> = current
+        .as_ref()
+        .map(|id| app.index.backlinks(id))
+        .unwrap_or_default();
+    let outgoing: Vec<String> = current
+        .as_ref()
+        .map(|id| app.index.outgoing(id))
+        .unwrap_or_default();
+
+    let mut back_col = column![section_header("Backlinks")].spacing(SPACE_8);
+    if current.is_none() {
+        back_col = back_col.push(text("Open a note to see backlinks").size(13).color(TEXT_MUTED));
+    } else if backlinks.is_empty() {
+        back_col = back_col.push(text("No backlinks yet").size(13).color(TEXT_MUTED));
+    } else {
+        for id in &backlinks {
+            back_col = back_col.push(note_button(id, false));
+        }
+    }
+
+    let mut out_col = column![section_header("Outgoing links")].spacing(SPACE_8);
+    if current.is_none() {
+        out_col =
+            out_col.push(text("Open a note to see its links").size(13).color(TEXT_MUTED));
+    } else if outgoing.is_empty() {
+        out_col = out_col.push(text("No outgoing links").size(13).color(TEXT_MUTED));
+    } else {
+        for id in &outgoing {
+            out_col = out_col.push(note_button(id, false));
+        }
+    }
+
+    let mut tags_col = column![section_header("Tags")].spacing(SPACE_8);
+    let all_tags = app.index.all_tags();
+    if all_tags.is_empty() {
+        tags_col = tags_col.push(text("No tags yet").size(13).color(TEXT_MUTED));
+    } else {
+        for (tag, notes) in &all_tags {
+            tags_col = tags_col.push(
+                ghost_button(
+                    format!("{tag} ({})", notes.len()),
+                    false,
+                    Some(Message::OpenTag(tag.clone())),
+                )
+                .width(Fill),
+            );
+        }
+    }
+
+    let mut outline_col = column![section_header("Outline")].spacing(SPACE_8);
+    if current.is_none() {
+        outline_col =
+            outline_col.push(text("Open a note to see its outline").size(13).color(TEXT_MUTED));
+    } else if app.current_headings.is_empty() {
+        outline_col = outline_col.push(text("No headings").size(13).color(TEXT_MUTED));
+    } else {
+        for heading in &app.current_headings {
+            // Click-to-jump is a no-op in MVP (headings carry no line numbers).
+            outline_col = outline_col.push(text(format!("- {heading}")).size(13).color(TEXT_PRIMARY));
+        }
+    }
+
     let body = scrollable(
         column![
-            section("Backlinks", &["app-shell plan", "release checklist"]),
-            section("Outline", &["Design tokens", "Layout", "Open questions"]),
-            section("Tags", &["#skeleton", "#iced"]),
+            Element::from(back_col),
+            Element::from(out_col),
+            Element::from(tags_col),
+            Element::from(outline_col),
         ]
         .spacing(SPACE_24)
         .padding(SPACE_16),
@@ -221,19 +1125,34 @@ fn right_inspector() -> Element<'static, Message> {
         .into()
 }
 
-fn section<'a>(title: &'static str, rows: &'a [&'a str]) -> Element<'a, Message> {
-    let mut col = column![text(title.to_uppercase()).size(12).color(TEXT_MUTED)].spacing(SPACE_8);
-    for row in rows {
-        col = col.push(text(*row).size(13).color(TEXT_PRIMARY));
-    }
-    col.into()
-}
+fn status_bar(app: &App) -> Element<'_, Message> {
+    let vault_name = app
+        .vault_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| app.vault_path.display().to_string());
+    let words = if app.current_id.is_some() {
+        app.content.text().split_whitespace().count()
+    } else {
+        0
+    };
+    let (state_text, state_color) = if app.dirty {
+        ("unsaved changes", ACCENT)
+    } else if app.external_changed {
+        ("changed on disk", ACCENT)
+    } else if app.current_id.is_some() {
+        ("saved", TEXT_MUTED)
+    } else {
+        ("no note open", TEXT_MUTED)
+    };
 
-fn status_bar() -> Element<'static, Message> {
     row![
-        text("vault: sample-vault").size(12).color(TEXT_MUTED),
-        text("0 words").size(12).color(TEXT_MUTED),
-        text("sync: off").size(12).color(TEXT_MUTED),
+        text(vault_name).size(12).color(TEXT_MUTED),
+        text(format!("{} notes", app.files.len())).size(12).color(TEXT_MUTED),
+        text(format!("{words} words")).size(12).color(TEXT_MUTED),
+        text(state_text).size(12).color(state_color),
+        text(app.status.clone()).size(12).color(TEXT_MUTED).width(Fill),
+        text("local vault").size(12).color(TEXT_MUTED),
     ]
     .spacing(SPACE_24)
     .padding([SPACE_4, SPACE_12])
@@ -241,5 +1160,3 @@ fn status_bar() -> Element<'static, Message> {
     .align_y(Alignment::Center)
     .into()
 }
-
-
