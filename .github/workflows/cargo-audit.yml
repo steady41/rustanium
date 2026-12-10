@@ -22,6 +22,7 @@ on:
 # Least privilege: this workflow only reads the repo (Cargo.lock + sources).
 permissions:
   contents: read
+  checks: write
 
 # Same concurrency pattern as ci.yml: cancel superseded runs on a ref.
 concurrency:
