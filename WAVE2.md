@@ -312,3 +312,8 @@ one-liners. Suggested apply order: logging → seed → symlink →
 a11y → heading-lines → aliases → daily-note → graph-open →
 preview-links → design theme+fonts → design-wiring →
 content-search → palette; push + CI-green between patches.
+Update: `notes-wave1/unlinked-mentions-patch/unlinked-mentions.patch`
+ready (apply-check passes at `2e1e4b2`, additive `find_unlinked_
+mentions` helper, 10 tests; app follow-up consumes content-search's
+retained note texts, call on selection change only) — slot it
+after aliases: … heading-lines → aliases → unlinked → daily-note …
