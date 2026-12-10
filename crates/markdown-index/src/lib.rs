@@ -20,7 +20,10 @@
 //!   Tags are kept as written but de-duplicated case-insensitively, keeping
 //!   the first form seen in the note.
 //! * ATX headings `# Title` .. `###### Title` (`#` followed by space/tab/EOL;
-//!   trailing closing `#`s stripped). Empty headings are skipped.
+//!   trailing closing `#`s stripped). Empty headings are skipped. Titles land
+//!   in `headings` (document order) and, in the same order, in
+//!   `heading_infos` with their 1-based line number in the original text
+//!   (frontmatter lines count) and ATX level (1..=6).
 //! * Frontmatter: if the text starts with a `---` block closed by `---`/`...`,
 //!   only a simple `tags:` key is read — inline (`tags: [a, b]`, also plain
 //!   comma/space lists) and dash list items. Other fields are ignored. The
@@ -83,21 +86,38 @@ pub struct RawLink {
     pub embed: bool,
 }
 
+/// One ATX heading found in a note, with its position for click-to-jump.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadingInfo {
+    /// Heading title, closing `#`s stripped (same text as the matching
+    /// entry in [`ParsedNote::headings`]).
+    pub title: String,
+    /// 1-based line number in the original note text (lines inside a
+    /// frontmatter block count, so this matches editor line numbers).
+    pub line_no: usize,
+    /// ATX level: number of leading `#`s, 1..=6.
+    pub level: u8,
+}
+
 /// Everything extracted from one note by [`parse_note`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ParsedNote {
     pub links: Vec<RawLink>,
     pub tags: Vec<String>,
     pub headings: Vec<String>,
+    /// Per-heading position/level, parallel to `headings`: same length,
+    /// same order, and `heading_infos[i].title == headings[i]`.
+    pub heading_infos: Vec<HeadingInfo>,
 }
 
 /// Parse one markdown note's text. See the crate docs for rules and limits.
 pub fn parse_note(text: &str) -> ParsedNote {
-    let (mut tags, body) = split_frontmatter(text);
+    let (mut tags, body, body_line_offset) = split_frontmatter(text);
     let mut links = Vec::new();
     let mut headings = Vec::new();
+    let mut heading_infos = Vec::new();
     let mut in_fence = false;
-    for line in body.lines() {
+    for (line_idx, line) in body.lines().enumerate() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_fence = !in_fence;
@@ -106,7 +126,12 @@ pub fn parse_note(text: &str) -> ParsedNote {
         if in_fence {
             continue;
         }
-        if let Some(title) = parse_heading(line) {
+        if let Some((title, level)) = parse_heading(line) {
+            heading_infos.push(HeadingInfo {
+                line_no: body_line_offset + line_idx + 1,
+                title: title.clone(),
+                level,
+            });
             headings.push(title);
         }
         scan_line(line, &mut links, &mut tags);
@@ -115,6 +140,7 @@ pub fn parse_note(text: &str) -> ParsedNote {
         links,
         tags,
         headings,
+        heading_infos,
     }
 }
 
@@ -402,19 +428,21 @@ fn rewrite_markdown_link(
 // Frontmatter
 // ---------------------------------------------------------------------------
 
-/// Returns (tags, body). No/unterminated frontmatter -> ([], whole text).
-fn split_frontmatter(text: &str) -> (Vec<String>, &str) {
+/// Returns (tags, body, body_line_offset). No/unterminated frontmatter ->
+/// ([], whole text, 0). `body_line_offset` is the number of lines skipped
+/// before `body` starts, so heading line numbers stay original-text based.
+fn split_frontmatter(text: &str) -> (Vec<String>, &str, usize) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     if lines.first().map(|l| l.trim()) != Some("---") {
-        return (Vec::new(), text);
+        return (Vec::new(), text, 0);
     }
     let Some(close) = lines[1..]
         .iter()
         .position(|l| matches!(l.trim(), "---" | "..."))
         .map(|p| p + 1)
     else {
-        return (Vec::new(), text); // unterminated: treat everything as body
+        return (Vec::new(), text, 0); // unterminated: treat everything as body
     };
     let mut tags = Vec::new();
     let mut in_tags_list = false;
@@ -439,7 +467,7 @@ fn split_frontmatter(text: &str) -> (Vec<String>, &str) {
         }
     }
     let body_start: usize = lines[..=close].iter().map(|l| l.len()).sum();
-    (tags, &text[body_start..])
+    (tags, &text[body_start..], close + 1)
 }
 
 fn has_tags_key(s: &str) -> bool {
@@ -498,7 +526,9 @@ fn push_tag(tags: &mut Vec<String>, tag: &str) {
 // Headings, inline scanning
 // ---------------------------------------------------------------------------
 
-fn parse_heading(line: &str) -> Option<String> {
+/// Returns (title, ATX level) for an ATX heading line, using the existing
+/// detection rules; `None` for non-headings and empty headings.
+fn parse_heading(line: &str) -> Option<(String, u8)> {
     let s = line.trim_start();
     let hashes = s.chars().take_while(|&c| c == '#').count();
     if hashes == 0 || hashes > 6 {
@@ -525,7 +555,7 @@ fn parse_heading(line: &str) -> Option<String> {
     if title.is_empty() {
         None
     } else {
-        Some(title.to_string())
+        Some((title.to_string(), hashes as u8))
     }
 }
 
@@ -1023,6 +1053,84 @@ mod tests {
         assert_eq!(p.headings, vec!["Heading One", "Heading Two"]);
         // case-insensitive dedup keeps first form "tagone"
         assert_eq!(p.tags, vec!["tagone", "nested/tag", "_UNDER_score"]);
+    }
+
+    // -- heading_infos (Wave 3 prep) ----------------------------------------
+
+    fn hi(title: &str, line_no: usize, level: u8) -> HeadingInfo {
+        HeadingInfo {
+            title: title.to_string(),
+            line_no,
+            level,
+        }
+    }
+
+    fn assert_heading_invariant(p: &ParsedNote) {
+        let titles: Vec<&str> = p.heading_infos.iter().map(|h| h.title.as_str()).collect();
+        let headings: Vec<&str> = p.headings.iter().map(|h| h.as_str()).collect();
+        assert_eq!(titles, headings, "heading_infos titles must equal headings in order");
+    }
+
+    #[test]
+    fn heading_infos_order_titles_levels_and_lines() {
+        let p = parse_note("# Title\nintro\n## Section One ##\ntext\n### Sub Section\n###### Deep\n");
+        assert_eq!(p.headings, vec!["Title", "Section One", "Sub Section", "Deep"]);
+        assert_eq!(
+            p.heading_infos,
+            vec![
+                hi("Title", 1, 1),
+                hi("Section One", 3, 2),
+                hi("Sub Section", 5, 3),
+                hi("Deep", 6, 6),
+            ]
+        );
+        assert_heading_invariant(&p);
+    }
+
+    #[test]
+    fn heading_infos_skip_fenced_heading_like_lines() {
+        let p = parse_note("# Before\n```\n# Not A Heading\n## Also Not\n```\n## After\n");
+        assert_eq!(p.headings, vec!["Before", "After"]);
+        assert_eq!(p.heading_infos, vec![hi("Before", 1, 1), hi("After", 6, 2)]);
+        assert_heading_invariant(&p);
+    }
+
+    #[test]
+    fn heading_infos_skip_empty_headings() {
+        let p = parse_note("# \n##\n## \n## Real\n#\n");
+        assert_eq!(p.headings, vec!["Real"]);
+        assert_eq!(p.heading_infos, vec![hi("Real", 4, 2)]);
+        assert_heading_invariant(&p);
+    }
+
+    #[test]
+    fn heading_infos_crlf_line_numbers() {
+        let p = parse_note("# One\r\nbody\r\n## Two\r\n\r\n### Three\r\n");
+        assert_eq!(p.headings, vec!["One", "Two", "Three"]);
+        assert_eq!(
+            p.heading_infos,
+            vec![hi("One", 1, 1), hi("Two", 3, 2), hi("Three", 5, 3)]
+        );
+        assert_heading_invariant(&p);
+    }
+
+    #[test]
+    fn heading_infos_unicode_titles_preserved() {
+        let p = parse_note("# Über café — Título ✓\n## 中文标题 テスト\n");
+        assert_eq!(p.headings, vec!["Über café — Título ✓", "中文标题 テスト"]);
+        assert_eq!(
+            p.heading_infos,
+            vec![hi("Über café — Título ✓", 1, 1), hi("中文标题 テスト", 2, 2)]
+        );
+        assert_heading_invariant(&p);
+    }
+
+    #[test]
+    fn heading_infos_line_numbers_count_frontmatter() {
+        let p = parse_note("---\ntags: [x]\n# Not A Heading\n---\n# Body Heading\n");
+        assert_eq!(p.headings, vec!["Body Heading"]);
+        assert_eq!(p.heading_infos, vec![hi("Body Heading", 5, 1)]);
+        assert_heading_invariant(&p);
     }
 
     #[test]
