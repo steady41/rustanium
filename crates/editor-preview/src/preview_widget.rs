@@ -4,12 +4,15 @@
 //! The caller owns scrolling: [`preview_view`] returns a plain column with
 //! no `scrollable` inside, ready to be wrapped by the app shell.
 //!
-//! Links are styled (accent colour + underline) but **not clickable**:
-//! spans are built with `iced`'s `Span<'a, (), Font>` and `.link(..)` is
-//! never set, because [`preview_view`] is generic over the caller's
-//! `Message` and cannot construct a message for a link click. Wiring link
-//! clicks (URL/wikilink navigation) is the app shell's job — it would mean
-//! a variant of this API that takes an `Fn(String) -> Message`.
+//! Links are styled (accent colour + underline) in both variants.
+//! [`preview_view`] leaves them inert: spans carry no link payload, so
+//! the rich-text widget never treats them as clickable. [`preview_view_linked`]
+//! instead attaches each link destination `String` as the span's link
+//! payload and converts clicks to caller messages with
+//! `Rich::on_link_click` (iced 0.14: `Span<'a, Link, Font>` is generic over
+//! a payload `Link` — here the destination — and `on_link_click` is
+//! `Fn(Link) -> Message`). Resolving/opening the destination (wikilink
+//! target, markdown link, or URL) is the app shell's job.
 
 use iced::font::{Style as FontStyle, Weight};
 // NOTE: `mod column` is private in iced_widget; Column is re-exported at
@@ -33,25 +36,80 @@ pub fn preview_view<'a, Message>(blocks: &[PreviewBlock]) -> Element<'a, Message
 where
     Message: 'a,
 {
-    let prefixes = list_prefixes(blocks);
-    let mut col = Column::new().width(Fill).spacing(12);
-    for (block, prefix) in blocks.iter().zip(prefixes.iter()) {
-        col = col.push(block_element(block, prefix.as_deref()));
-    }
-    col.into()
+    preview_view_with::<'a, Message, ()>(blocks, &no_link, None::<fn(()) -> Message>)
 }
 
-fn block_element<'a, Message>(
-    block: &PreviewBlock,
-    list_prefix: Option<&str>,
+/// Like [`preview_view`], but link spans are clickable: clicking one calls
+/// `on_link` with the link destination (for markdown links the verbatim
+/// `dest_url`; for wikilinks the target as written, e.g. `My Note` or
+/// `Note#Section` — see [`crate::preview::SpanKind::Link`]) and publishes
+/// the returned `Message`. Image destinations arrive the same way (the
+/// preview parser reports images as link spans), so the caller decides
+/// what to do with non-note destinations.
+///
+/// `on_link` must be `Clone` because one clone is handed to each rich-text
+/// block that needs a click handler. A plain variant constructor such as
+/// `Message::OpenPreviewLink` (a `fn(String) -> Message` pointer) satisfies
+/// this trivially. No bound is imposed on `Message` beyond `'a`: the
+/// destination `String` is the rich-text link payload (iced requires link
+/// payloads to be `Clone + 'static`, which `String` is), and conversion to
+/// `Message` happens at click time, not at construction.
+pub fn preview_view_linked<'a, Message>(
+    blocks: &[PreviewBlock],
+    on_link: impl Fn(String) -> Message + Clone + 'a,
 ) -> Element<'a, Message>
 where
     Message: 'a,
 {
+    preview_view_with::<'a, Message, String>(blocks, &string_link, Some(on_link))
+}
+
+/// Single rendering path behind [`preview_view`] and
+/// [`preview_view_linked`]. `Link` is the rich-text span link-payload type
+/// (`()` for inert links, `String` destination for clickable ones);
+/// `link_for` decides, per destination, whether a span carries a payload,
+/// and `on_link_click` (when present) is attached to every rich-text block.
+fn preview_view_with<'a, Message, Link>(
+    blocks: &[PreviewBlock],
+    link_for: &dyn Fn(&str) -> Option<Link>,
+    on_link_click: Option<impl Fn(Link) -> Message + Clone + 'a>,
+) -> Element<'a, Message>
+where
+    Message: 'a,
+    Link: Clone + 'static,
+{
+    let prefixes = list_prefixes(blocks);
+    let mut col = Column::new().width(Fill).spacing(12);
+    for (block, prefix) in blocks.iter().zip(prefixes.iter()) {
+        col = col.push(block_element_with(
+            block,
+            prefix.as_deref(),
+            link_for,
+            on_link_click.clone(),
+        ));
+    }
+    col.into()
+}
+
+fn block_element_with<'a, Message, Link>(
+    block: &PreviewBlock,
+    list_prefix: Option<&str>,
+    link_for: &dyn Fn(&str) -> Option<Link>,
+    on_link_click: Option<impl Fn(Link) -> Message + 'a>,
+) -> Element<'a, Message>
+where
+    Message: 'a,
+    Link: Clone + 'static,
+{
     match block {
         PreviewBlock::Heading { level, spans } => {
             let size = f32::from(heading_size(*level));
-            let rich = rich_text(rich_spans(spans, None, true, false))
+            let rich = rich_text(rich_spans(spans, None, true, false, link_for));
+            let rich = match on_link_click {
+                Some(f) => rich.on_link_click(f),
+                None => rich,
+            };
+            let rich = rich
                 .size(size)
                 .font(Font {
                     weight: Weight::Bold,
@@ -70,15 +128,23 @@ where
                 .into()
         }
         PreviewBlock::Paragraph { spans } => {
-            rich_text(rich_spans(spans, None, false, false))
-                .size(16)
+            let rich = rich_text(rich_spans(spans, None, false, false, link_for));
+            let rich = match on_link_click {
+                Some(f) => rich.on_link_click(f),
+                None => rich,
+            };
+            rich.size(16)
                 .line_height(LineHeight::Relative(1.55))
                 .width(Fill)
                 .into()
         }
         PreviewBlock::ListItem { spans, .. } => {
-            rich_text(rich_spans(spans, list_prefix, false, false))
-                .size(16)
+            let rich = rich_text(rich_spans(spans, list_prefix, false, false, link_for));
+            let rich = match on_link_click {
+                Some(f) => rich.on_link_click(f),
+                None => rich,
+            };
+            rich.size(16)
                 .line_height(LineHeight::Relative(1.55))
                 .width(Fill)
                 .into()
@@ -104,33 +170,39 @@ where
                 )
         })
         .into(),
-        PreviewBlock::Quote { spans } => container(
-            rich_text(rich_spans(spans, None, false, true))
-                .size(16)
-                .line_height(LineHeight::Relative(1.55))
-                .width(Fill)
-                .style(|theme: &Theme| iced::widget::text::Style {
-                    color: Some(muted_color(theme)),
-                }),
-        )
-        .width(Fill)
-        .padding(Padding {
-            top: 6.0,
-            right: 8.0,
-            bottom: 6.0,
-            left: 12.0,
-        })
-        // iced 0.14 Border has no per-side widths (uniform `width: f32`
-        // only), so this is the documented fallback: a full 1px accent
-        // border instead of a left-only 3px rule.
-        .style(|theme: &Theme| {
-            container::Style::default().border(
-                Border::default()
-                    .width(1)
-                    .color(theme.palette().primary),
+        PreviewBlock::Quote { spans } => {
+            let rich = rich_text(rich_spans(spans, None, false, true, link_for));
+            let rich = match on_link_click {
+                Some(f) => rich.on_link_click(f),
+                None => rich,
+            };
+            container(
+                rich.size(16)
+                    .line_height(LineHeight::Relative(1.55))
+                    .width(Fill)
+                    .style(|theme: &Theme| iced::widget::text::Style {
+                        color: Some(muted_color(theme)),
+                    }),
             )
-        })
-        .into(),
+            .width(Fill)
+            .padding(Padding {
+                top: 6.0,
+                right: 8.0,
+                bottom: 6.0,
+                left: 12.0,
+            })
+            // iced 0.14 Border has no per-side widths (uniform `width: f32`
+            // only), so this is the documented fallback: a full 1px accent
+            // border instead of a left-only 3px rule.
+            .style(|theme: &Theme| {
+                container::Style::default().border(
+                    Border::default()
+                        .width(1)
+                        .color(theme.palette().primary),
+                )
+            })
+            .into()
+        }
         PreviewBlock::Rule => container(text(""))
             .width(Fill)
             .height(1)
@@ -141,31 +213,67 @@ where
     }
 }
 
+/// Destination of a link span, if any: the verbatim markdown destination
+/// or wikilink target (including any `#heading` fragment) carried by
+/// [`SpanKind::Link`]. Every other kind — including image destinations,
+/// which the preview parser also reports as `Link` — maps as documented
+/// on [`SpanKind::Link`]; non-link kinds yield `None`.
+fn span_link_target(kind: &SpanKind) -> Option<&str> {
+    match kind {
+        SpanKind::Link(dest) => Some(dest.as_str()),
+        _ => None,
+    }
+}
+
+/// Inert-mode link converter: never attaches a payload, so spans render
+/// exactly as [`preview_view`] always has (styled, not clickable).
+fn no_link(_dest: &str) -> Option<()> {
+    None
+}
+
+/// Linked-mode link converter: the destination itself is the payload.
+fn string_link(dest: &str) -> Option<String> {
+    Some(dest.to_owned())
+}
+
 /// Map preview spans to iced rich spans. Text is cloned into owned
 /// fragments, so the resulting spans outlive `spans` (any `'a` works).
-fn rich_spans<'a>(
+fn rich_spans<'a, Link>(
     spans: &[Span],
     prefix: Option<&str>,
     bold_base: bool,
     quote: bool,
-) -> Vec<RichSpan<'a, (), Font>> {
-    let mut out: Vec<RichSpan<'a, (), Font>> = Vec::with_capacity(spans.len() + 1);
+    link_for: &dyn Fn(&str) -> Option<Link>,
+) -> Vec<RichSpan<'a, Link, Font>> {
+    let mut out: Vec<RichSpan<'a, Link, Font>> = Vec::with_capacity(spans.len() + 1);
     if let Some(prefix) = prefix {
         out.push(RichSpan::new(prefix.to_owned()));
     }
     for span in spans {
-        out.push(to_rich_span(span, bold_base, quote));
+        out.push(to_rich_span(span, bold_base, quote, link_for));
     }
     out
 }
 
-fn to_rich_span<'a>(span: &Span, bold_base: bool, quote: bool) -> RichSpan<'a, (), Font> {
+fn to_rich_span<'a, Link>(
+    span: &Span,
+    bold_base: bool,
+    quote: bool,
+    link_for: &dyn Fn(&str) -> Option<Link>,
+) -> RichSpan<'a, Link, Font> {
     let mut rich = RichSpan::new(span.text.clone());
     if let Some(font) = font_for_kind(&span.kind, bold_base, quote) {
         rich = rich.font(font);
     }
     if matches!(span.kind, SpanKind::Link(_)) {
+        // Styling is unconditional (identical in both modes); only the
+        // click payload depends on `link_for`.
         rich = rich.color(link_color()).underline(true);
+        if let Some(dest) = span_link_target(&span.kind) {
+            if let Some(link) = link_for(dest) {
+                rich = rich.link(link);
+            }
+        }
     }
     rich
 }
@@ -411,5 +519,75 @@ mod tests {
         assert_eq!(code_display_text("a"), "a");
         assert_eq!(code_display_text(""), "");
         assert_eq!(code_display_text("\n"), "");
+    }
+
+    #[test]
+    fn span_link_target_mapping() {
+        // Markdown-link destination, verbatim.
+        assert_eq!(
+            span_link_target(&SpanKind::Link("https://example.com".into())),
+            Some("https://example.com")
+        );
+        // Wikilink target, verbatim — including a #heading fragment.
+        assert_eq!(
+            span_link_target(&SpanKind::Link("My Note".into())),
+            Some("My Note")
+        );
+        assert_eq!(
+            span_link_target(&SpanKind::Link("Note#Section".into())),
+            Some("Note#Section")
+        );
+        // An empty destination passes through untouched (the caller's
+        // resolver decides what to do with it).
+        assert_eq!(span_link_target(&SpanKind::Link(String::new())), Some(""));
+        // Every non-link kind yields no payload.
+        assert_eq!(span_link_target(&SpanKind::Plain), None);
+        assert_eq!(span_link_target(&SpanKind::Bold), None);
+        assert_eq!(span_link_target(&SpanKind::Italic), None);
+        assert_eq!(span_link_target(&SpanKind::Code), None);
+    }
+
+    #[test]
+    fn link_converters_match_modes() {
+        // Inert mode never attaches a payload.
+        assert_eq!(no_link("https://example.com"), None);
+        assert_eq!(no_link("My Note"), None);
+        // Linked mode carries the destination verbatim.
+        assert_eq!(
+            string_link("https://example.com"),
+            Some("https://example.com".to_owned())
+        );
+        assert_eq!(string_link("My Note"), Some("My Note".to_owned()));
+        assert_eq!(string_link(""), Some(String::new()));
+    }
+
+    #[test]
+    fn span_link_targets_from_rendered_preview() {
+        let blocks = crate::preview::render_preview(
+            "See [[My Note|the note]] and [docs](https://example.com) plus [[Note#Section]]\n",
+        );
+        let targets: Vec<Option<&str>> = blocks
+            .iter()
+            .flat_map(|block| match block {
+                PreviewBlock::Paragraph { spans }
+                | PreviewBlock::Heading { spans, .. }
+                | PreviewBlock::ListItem { spans, .. }
+                | PreviewBlock::Quote { spans } => {
+                    spans.iter().map(|s| span_link_target(&s.kind)).collect::<Vec<_>>()
+                }
+                PreviewBlock::CodeBlock { .. } | PreviewBlock::Rule => Vec::new(),
+            })
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                None,
+                Some("My Note"),
+                None,
+                Some("https://example.com"),
+                None,
+                Some("Note#Section"),
+            ]
+        );
     }
 }
