@@ -1544,7 +1544,9 @@ mod tests {
         );
         assert_eq!(p.aliases, vec!["Rustanium App", "Rusty"]);
         assert_eq!(p.tags, vec!["project", "live"]);
-        assert_eq!(p.headings, vec!["Body"]);
+        // Heading titles keep trailing "#tag" text (existing parse_heading
+        // semantics; only a closing ATX hash sequence is stripped).
+        assert_eq!(p.headings, vec!["Body #live"]);
 
         // Dash list: whole rest of line per item; next top-level key ends it.
         let d = parse_note(
