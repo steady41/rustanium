@@ -25,12 +25,15 @@
 //!   `heading_infos` with their 1-based line number in the original text
 //!   (frontmatter lines count) and ATX level (1..=6).
 //! * Frontmatter: if the text starts with a `---` block closed by `---`/`...`,
-//!   only simple `tags:` and `aliases:` keys are read — inline
-//!   (`tags: [a, b]`, also plain comma/space lists) and dash list items.
-//!   Aliases additionally accept the singular `alias:` key, plain comma
-//!   lists, and a plain scalar as a single alias (which may contain spaces,
-//!   e.g. `aliases: Rustanium App`). Other fields are ignored. The
-//!   frontmatter block itself is not scanned for links/tags/headings.
+//!   only simple `tags:`, `aliases:` and word-goal (`goal:` / `wordgoal:`)
+//!   keys are read — inline (`tags: [a, b]`, also plain comma/space lists)
+//!   and dash list items. Aliases additionally accept the singular
+//!   `alias:` key, plain comma lists, and a plain scalar as a single alias
+//!   (which may contain spaces, e.g. `aliases: Rustanium App`). The
+//!   word-goal keys take their first whitespace-separated token as an
+//!   integer word goal (see [`ParsedNote::word_goal`]). Other fields are
+//!   ignored. The frontmatter block itself is not scanned for
+//!   links/tags/headings.
 //!
 //! Ignored regions: fenced code blocks (a line whose trimmed start begins with
 //! <code>```</code> or `~~~` toggles the fence) and inline code spans on the
@@ -120,11 +123,20 @@ pub struct ParsedNote {
     /// Alternative names from frontmatter `aliases:` (or singular
     /// `alias:`), as written, de-duplicated case-insensitively.
     pub aliases: Vec<String>,
+    /// Per-note word-count goal from frontmatter `goal:` (preferred) or
+    /// `wordgoal:` (fallback): the first integer token of the value,
+    /// quotes stripped. Keys are matched ASCII-case-insensitively; the
+    /// first occurrence of each key wins. Invalid, non-numeric, negative
+    /// or zero values yield `None` (a zero goal is documented as unset —
+    /// there is no meaningful "reach 0 words" state). When both keys
+    /// yield a valid value, `goal:` wins; an invalid `goal:` does not
+    /// block a valid `wordgoal:`.
+    pub word_goal: Option<u32>,
 }
 
 /// Parse one markdown note's text. See the crate docs for rules and limits.
 pub fn parse_note(text: &str) -> ParsedNote {
-    let (mut tags, aliases, body, body_line_offset) = split_frontmatter(text);
+    let (mut tags, aliases, word_goal, body, body_line_offset) = split_frontmatter(text);
     let mut links = Vec::new();
     let mut headings = Vec::new();
     let mut heading_infos = Vec::new();
@@ -154,6 +166,7 @@ pub fn parse_note(text: &str) -> ParsedNote {
         headings,
         heading_infos,
         aliases,
+        word_goal,
     }
 }
 
@@ -441,31 +454,49 @@ fn rewrite_markdown_link(
 // Frontmatter
 // ---------------------------------------------------------------------------
 
-/// Returns (tags, aliases, body, body_line_offset).
-/// No/unterminated frontmatter -> ([], [], whole text, 0).
+/// Returns (tags, aliases, word_goal, body, body_line_offset).
+/// No/unterminated frontmatter -> ([], [], None, whole text, 0).
 /// `body_line_offset` is the number of lines skipped before `body`
 /// starts, so heading line numbers stay original-text based.
-fn split_frontmatter(text: &str) -> (Vec<String>, Vec<String>, &str, usize) {
+fn split_frontmatter(text: &str) -> (Vec<String>, Vec<String>, Option<u32>, &str, usize) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     if lines.first().map(|l| l.trim()) != Some("---") {
-        return (Vec::new(), Vec::new(), text, 0);
+        return (Vec::new(), Vec::new(), None, text, 0);
     }
     let Some(close) = lines[1..]
         .iter()
         .position(|l| matches!(l.trim(), "---" | "..."))
         .map(|p| p + 1)
     else {
-        return (Vec::new(), Vec::new(), text, 0); // unterminated: treat as body
+        return (Vec::new(), Vec::new(), None, text, 0); // unterminated: treat as body
     };
     let mut tags = Vec::new();
     let mut aliases = Vec::new();
+    // Word-goal keys: first occurrence of each key wins (valid or not);
+    // a valid `goal:` value takes precedence over `wordgoal:` at return.
+    let mut word_goal: Option<u32> = None;
+    let mut word_goal_seen = false;
+    let mut wordgoal_fallback: Option<u32> = None;
+    let mut wordgoal_seen = false;
     let mut in_tags_list = false;
     let mut in_aliases_list = false;
     for raw in &lines[1..close] {
         let line = raw.trim_end_matches(['\n', '\r']);
         let trimmed = line.trim_start();
-        if has_tags_key(trimmed) {
+        if let Some((key, rest)) = word_goal_key_rest(trimmed) {
+            // A word-goal key is a new top-level key: it ends either
+            // dash list, exactly like the reset branch below.
+            in_tags_list = false;
+            in_aliases_list = false;
+            if key == "goal" && !word_goal_seen {
+                word_goal_seen = true;
+                word_goal = parse_word_goal_value(rest);
+            } else if key == "wordgoal" && !wordgoal_seen {
+                wordgoal_seen = true;
+                wordgoal_fallback = parse_word_goal_value(rest);
+            }
+        } else if has_tags_key(trimmed) {
             in_tags_list = true;
             in_aliases_list = false;
             let rest = trimmed[5..].trim();
@@ -498,7 +529,42 @@ fn split_frontmatter(text: &str) -> (Vec<String>, Vec<String>, &str, usize) {
         }
     }
     let body_start: usize = lines[..=close].iter().map(|l| l.len()).sum();
-    (tags, aliases, &text[body_start..], close + 1)
+    (
+        tags,
+        aliases,
+        word_goal.or(wordgoal_fallback),
+        &text[body_start..],
+        close + 1,
+    )
+}
+
+/// Rest after a `goal:` or `wordgoal:` key, tagged with which key it
+/// was (`"goal"` / `"wordgoal"`), if this (trimmed) line has one. Keys
+/// are matched ASCII-case-insensitively (byte-wise `eq_ignore_ascii_case`
+/// on the pure-ASCII prefix, as in `has_tags_key`/`alias_key_rest`, so
+/// slicing at 9 / 5 bytes is on char boundaries) — i.e. keys are compared
+/// lowercased, so `GOAL:`/`WordGoal:` match. `wordgoal:` is checked
+/// first (the longer prefix).
+fn word_goal_key_rest(s: &str) -> Option<(&'static str, &str)> {
+    let b = s.as_bytes();
+    if b.get(..9).is_some_and(|p| p.eq_ignore_ascii_case(b"wordgoal:")) {
+        Some(("wordgoal", &s[9..]))
+    } else if b.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"goal:")) {
+        Some(("goal", &s[5..]))
+    } else {
+        None
+    }
+}
+
+/// Parse a word-goal value: the first whitespace-separated token of
+/// `rest`, with surrounding single/double quotes stripped, parsed as a
+/// strictly positive `u32`. Non-numeric (incl. decimals), negative and
+/// zero tokens yield `None`.
+fn parse_word_goal_value(rest: &str) -> Option<u32> {
+    let token = rest.split_whitespace().next()?;
+    let token = token.trim_matches(|c| c == '"' || c == '\'');
+    let value: i64 = token.parse().ok()?;
+    u32::try_from(value).ok().filter(|v| *v > 0)
 }
 
 fn has_tags_key(s: &str) -> bool {
@@ -1140,6 +1206,142 @@ impl Index {
         }
         out.into_iter().collect()
     }
+    /// Aggregate statistics over the whole index for a dashboard/stats
+    /// panel. Built from the existing resolved adjacency: costs
+    /// O(total links × resolve) (each note's links resolve once via
+    /// [`Index::outgoing`], plus one [`Index::unresolved`] pass and one
+    /// [`Index::all_tags`] pass), so call it when a panel opens, not per
+    /// frame.
+    ///
+    /// Semantics:
+    /// - `total_links` counts de-duplicated resolved outgoing edges per
+    ///   note (exactly `outgoing(id).len()` summed; a self-link resolves to
+    ///   the note itself and therefore counts, once).
+    /// - `unresolved_links` sums `unresolved(id).len()`, i.e. distinct
+    ///   unresolved raw targets per note.
+    /// - `orphan_notes` (sorted by id) are notes with **no resolved edges
+    ///   in either direction**: no resolved outgoing (self-links count as
+    ///   outgoing, so a self-linked note is not an orphan) and no resolved
+    ///   incoming. A note whose links all fail to resolve therefore *is*
+    ///   an orphan by this definition.
+    /// - `most_linked` counts distinct linking notes per target (the
+    ///   note's own self-link counts as one source), only notes with at
+    ///   least one backlink appear, capped at 10.
+    /// - `most_tagged` counts notes per tag (case-insensitive grouping,
+    ///   display form as in [`Index::all_tags`]), capped at 10.
+    /// - Ties in both rankings: count descending, then id/tag ascending.
+    pub fn stats(&self) -> VaultStats {
+        let mut total_links = 0usize;
+        let mut unresolved_links = 0usize;
+        let mut has_resolved_outgoing: BTreeSet<NoteId> = BTreeSet::new();
+        let mut has_resolved_incoming: BTreeSet<NoteId> = BTreeSet::new();
+        let mut backlink_counts: BTreeMap<NoteId, usize> = BTreeMap::new();
+        for id in &self.ids {
+            // outgoing() de-duplicates per source, so each (source, target)
+            // edge is counted exactly once here.
+            let outgoing = self.outgoing(id);
+            total_links += outgoing.len();
+            if !outgoing.is_empty() {
+                has_resolved_outgoing.insert(id.clone());
+            }
+            for target in &outgoing {
+                has_resolved_incoming.insert(target.clone());
+                *backlink_counts.entry(target.clone()).or_insert(0) += 1;
+            }
+            unresolved_links += self.unresolved(id).len();
+        }
+        // `self.ids` is a BTreeSet, so orphans come out sorted by id.
+        let orphan_notes = self
+            .ids
+            .iter()
+            .filter(|id| {
+                !has_resolved_outgoing.contains(*id) && !has_resolved_incoming.contains(*id)
+            })
+            .cloned()
+            .collect();
+        let all_tags = self.all_tags();
+        VaultStats {
+            notes: self.ids.len(),
+            total_links,
+            unresolved_links,
+            distinct_tags: all_tags.len(),
+            orphan_notes,
+            most_linked: rank_top(backlink_counts.into_iter().collect(), 10),
+            most_tagged: rank_top(
+                all_tags
+                    .into_iter()
+                    .map(|(tag, notes)| (tag, notes.len()))
+                    .collect(),
+                10,
+            ),
+        }
+    }
+
+    /// Top `n` notes by backlink count (distinct linking notes; a
+    /// self-link counts the note itself as a source), count descending
+    /// then id ascending. Only notes with at least one backlink appear.
+    /// `n == 0` yields an empty vec without scanning. Cost is one
+    /// `outgoing()` pass over the vault — see [`Index::stats`].
+    pub fn top_linked(&self, n: usize) -> Vec<(NoteId, usize)> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut backlink_counts: BTreeMap<NoteId, usize> = BTreeMap::new();
+        for id in &self.ids {
+            for target in self.outgoing(id) {
+                *backlink_counts.entry(target).or_insert(0) += 1;
+            }
+        }
+        rank_top(backlink_counts.into_iter().collect(), n)
+    }
+
+    /// Top `n` tags by number of notes carrying them (case-insensitive
+    /// grouping, display form as in [`Index::all_tags`]), count
+    /// descending then tag ascending. `n == 0` yields an empty vec.
+    pub fn top_tagged(&self, n: usize) -> Vec<(String, usize)> {
+        if n == 0 {
+            return Vec::new();
+        }
+        rank_top(
+            self.all_tags()
+                .into_iter()
+                .map(|(tag, notes)| (tag, notes.len()))
+                .collect(),
+            n,
+        )
+    }
+
+}
+
+/// Aggregate statistics over an [`Index`]; see [`Index::stats`] for the
+/// exact semantics of each field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VaultStats {
+    /// Registered note ids (including `register`-only notes with no parse).
+    pub notes: usize,
+    /// Resolved outgoing edges, de-duplicated per source note.
+    pub total_links: usize,
+    /// Sum over notes of distinct unresolved raw link targets.
+    pub unresolved_links: usize,
+    /// Distinct tags under case-insensitive grouping.
+    pub distinct_tags: usize,
+    /// Sorted ids with no resolved edges in either direction (a note
+    /// linking only to missing targets counts as an orphan).
+    pub orphan_notes: Vec<NoteId>,
+    /// Top notes by backlink count (desc, tie id asc), capped at 10 by
+    /// [`Index::stats`]; zero-backlink notes are excluded.
+    pub most_linked: Vec<(NoteId, usize)>,
+    /// Top tags by note count (desc, tie tag asc), capped at 10 by
+    /// [`Index::stats`].
+    pub most_tagged: Vec<(String, usize)>,
+}
+
+/// Sort `(key, count)` pairs by count descending, then key ascending,
+/// and truncate to `n`.
+fn rank_top<T: Ord>(mut counts: Vec<(T, usize)>, n: usize) -> Vec<(T, usize)> {
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    counts.truncate(n);
+    counts
 }
 
 // ---------------------------------------------------------------------------
@@ -2094,5 +2296,222 @@ mod tests {
             ),
             "[[Rusty]] [[projects/Rustanium]] [[Rustanium]] [x](Rusty.md)"
         );
+    }
+
+    // -- word goal frontmatter ----------------------------------------------
+
+    #[test]
+    fn word_goal_plain_quoted_and_first_token() {
+        assert_eq!(
+            parse_note("---\ngoal: 500\n---\nBody").word_goal,
+            Some(500)
+        );
+        assert_eq!(
+            parse_note("---\ngoal: \"750\"\n---\nBody").word_goal,
+            Some(750)
+        );
+        assert_eq!(
+            parse_note("---\ngoal: '300'\n---\nBody").word_goal,
+            Some(300)
+        );
+        // First integer token wins; trailing words are ignored.
+        assert_eq!(
+            parse_note("---\ngoal: 500 words\n---\nBody").word_goal,
+            Some(500)
+        );
+    }
+
+    #[test]
+    fn word_goal_wordgoal_key_and_case_insensitive_keys() {
+        assert_eq!(
+            parse_note("---\nwordgoal: 250\n---\nBody").word_goal,
+            Some(250)
+        );
+        assert_eq!(
+            parse_note("---\nGOAL: 500\n---\nBody").word_goal,
+            Some(500)
+        );
+        assert_eq!(
+            parse_note("---\nWordGoal: 250\n---\nBody").word_goal,
+            Some(250)
+        );
+    }
+
+    #[test]
+    fn word_goal_invalid_and_zero_values_are_none() {
+        for value in ["abc", "-5", "12.5", "", "0"] {
+            let text = format!("---\ngoal: {value}\n---\nBody");
+            assert_eq!(
+                parse_note(&text).word_goal,
+                None,
+                "value {value:?} must not yield a goal"
+            );
+        }
+    }
+
+    #[test]
+    fn word_goal_missing_frontmatter_is_none() {
+        assert_eq!(parse_note("goal: 500\nBody").word_goal, None);
+        assert_eq!(parse_note("# No frontmatter\nBody").word_goal, None);
+    }
+
+    #[test]
+    fn word_goal_goal_key_wins_over_wordgoal() {
+        // Both keys valid: goal wins, in either order.
+        assert_eq!(
+            parse_note("---\ngoal: 500\nwordgoal: 250\n---\nBody").word_goal,
+            Some(500)
+        );
+        assert_eq!(
+            parse_note("---\nwordgoal: 250\ngoal: 500\n---\nBody").word_goal,
+            Some(500)
+        );
+        // An invalid goal does not block a valid wordgoal fallback.
+        assert_eq!(
+            parse_note("---\ngoal: nope\nwordgoal: 250\n---\nBody").word_goal,
+            Some(250)
+        );
+    }
+
+    #[test]
+    fn word_goal_does_not_disturb_tags_parsing() {
+        // goal: after a tags dash list ends the list (new top-level key);
+        // tags before it are unaffected and the goal still parses.
+        let p = parse_note("---\ntags:\n  - alpha\ngoal: 100\n---\nBody #beta");
+        assert_eq!(p.tags, vec!["alpha".to_string(), "beta".to_string()]);
+        assert_eq!(p.word_goal, Some(100));
+        // And a goal before tags leaves tag parsing intact too.
+        let p = parse_note("---\ngoal: 100\ntags: [project]\n---\nBody");
+        assert_eq!(p.tags, vec!["project".to_string()]);
+        assert_eq!(p.word_goal, Some(100));
+    }
+    // -- VaultStats / top_linked / top_tagged -------------------------------
+
+    #[test]
+    fn stats_empty_index_is_all_zero() {
+        assert_eq!(Index::default().stats(), VaultStats::default());
+    }
+
+    #[test]
+    fn stats_three_note_hub_leaf_orphan() {
+        let mut idx = Index::default();
+        // Duplicate [[leaf]] link must be de-duplicated by outgoing().
+        idx.upsert(
+            &"hub.md".to_string(),
+            &parse_note("[[leaf]] [[leaf]] #shared #hubtag"),
+        );
+        idx.upsert(&"leaf.md".to_string(), &parse_note("[[hub]] [[ghost]] #shared"));
+        idx.upsert(&"orphan.md".to_string(), &parse_note("#orphantag"));
+        assert_eq!(
+            idx.stats(),
+            VaultStats {
+                notes: 3,
+                total_links: 2, // hub->leaf, leaf->hub
+                unresolved_links: 1, // leaf's "ghost"
+                distinct_tags: 3,    // shared, hubtag, orphantag
+                orphan_notes: vec!["orphan.md".to_string()],
+                // hub and leaf each have exactly 1 backlink; tie -> id asc.
+                most_linked: vec![
+                    ("hub.md".to_string(), 1),
+                    ("leaf.md".to_string(), 1),
+                ],
+                // Tie at count 1 -> tag asc ("hubtag" < "orphantag").
+                most_tagged: vec![
+                    ("shared".to_string(), 2),
+                    ("hubtag".to_string(), 1),
+                    ("orphantag".to_string(), 1),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn stats_self_link_counts_and_prevents_orphan() {
+        let mut idx = Index::default();
+        // [[self]] and [[#Heading]] both resolve to self.md itself.
+        idx.upsert(&"self.md".to_string(), &parse_note("[[self]] [[#Heading]] #me"));
+        idx.upsert(&"other.md".to_string(), &parse_note("[[self]]"));
+        let stats = idx.stats();
+        assert_eq!(stats.notes, 2);
+        // One deduped self-edge from self.md + one edge from other.md.
+        assert_eq!(stats.total_links, 2);
+        assert_eq!(stats.unresolved_links, 0);
+        assert_eq!(stats.distinct_tags, 1);
+        assert!(stats.orphan_notes.is_empty());
+        // Backlink sources of self.md: itself (self-link) and other.md.
+        assert_eq!(stats.most_linked, vec![("self.md".to_string(), 2)]);
+        assert_eq!(stats.most_tagged, vec![("me".to_string(), 1)]);
+    }
+
+    #[test]
+    fn stats_note_with_only_unresolved_outgoing_is_orphan() {
+        // Chosen semantics (pinned here): orphan = no RESOLVED edges in
+        // either direction, so a note linking only to missing targets IS
+        // an orphan. The repeated [[missing]] also pins unresolved()
+        // de-duplication: 2 distinct targets, not 3 raw links.
+        let mut idx = Index::default();
+        idx.upsert(
+            &"lonely.md".to_string(),
+            &parse_note("[[missing]] [[missing]] [[also-missing]]"),
+        );
+        idx.register(&"plain.md".to_string()); // registered, never parsed
+        let stats = idx.stats();
+        assert_eq!(stats.notes, 2);
+        assert_eq!(stats.total_links, 0);
+        assert_eq!(stats.unresolved_links, 2);
+        assert_eq!(
+            stats.orphan_notes,
+            vec!["lonely.md".to_string(), "plain.md".to_string()]
+        );
+        assert!(stats.most_linked.is_empty());
+    }
+
+    #[test]
+    fn top_linked_tie_break_and_caps() {
+        let mut idx = Index::default();
+        idx.upsert(
+            &"src.md".to_string(),
+            &parse_note("[[zeta]] [[alpha]] [[mid]]"),
+        );
+        for id in ["alpha.md", "mid.md", "zeta.md"] {
+            idx.upsert(&id.to_string(), &parse_note(""));
+        }
+        // All three targets have exactly 1 backlink; tie -> id ascending.
+        assert_eq!(
+            idx.top_linked(10),
+            vec![
+                ("alpha.md".to_string(), 1),
+                ("mid.md".to_string(), 1),
+                ("zeta.md".to_string(), 1),
+            ]
+        );
+        assert_eq!(
+            idx.top_linked(2),
+            vec![("alpha.md".to_string(), 1), ("mid.md".to_string(), 1)]
+        );
+        assert!(idx.top_linked(0).is_empty());
+    }
+
+    #[test]
+    fn top_tagged_tie_break_and_caps() {
+        let mut idx = Index::default();
+        idx.upsert(&"n1.md".to_string(), &parse_note("#beta #alpha"));
+        idx.upsert(&"n2.md".to_string(), &parse_note("#beta #alpha"));
+        idx.upsert(&"n3.md".to_string(), &parse_note("#gamma"));
+        // alpha and beta tie at 2 notes; tie -> tag ascending.
+        assert_eq!(
+            idx.top_tagged(10),
+            vec![
+                ("alpha".to_string(), 2),
+                ("beta".to_string(), 2),
+                ("gamma".to_string(), 1),
+            ]
+        );
+        assert_eq!(
+            idx.top_tagged(2),
+            vec![("alpha".to_string(), 2), ("beta".to_string(), 2)]
+        );
+        assert!(idx.top_tagged(0).is_empty());
+        assert_eq!(idx.stats().distinct_tags, 3);
     }
 }
