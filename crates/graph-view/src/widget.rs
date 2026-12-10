@@ -43,6 +43,33 @@ pub fn node_radius(degree: usize) -> f32 {
     4.0 + (degree.min(14) as f32) * 0.9
 }
 
+/// Screen-space movement budget (canvas-relative px) for a press on a
+/// node to count as a click publishing [`GraphEvent::OpenNode`] rather
+/// than the start of a drag. Movement of exactly this distance is already
+/// a drag (see [`should_open`]). Screen space — not world space — because
+/// node radii are screen-space and zoom-independent (`node_radius`), so
+/// the budget means the same thing at every zoom.
+pub const CLICK_THRESHOLD_PX: f32 = 6.0;
+
+/// Extra slack (px) added to [`node_radius`] when hit-testing, so nodes
+/// stay easy to press/hover beyond their drawn disc. Shared by press and
+/// release hit tests (both go through `GraphCanvas::hit`).
+const HIT_PADDING_PX: f32 = 6.0;
+
+/// Pure click-vs-drag decision: true iff the pointer travelled strictly
+/// less than `threshold` px from `press_pos` to `release_pos` (Euclidean,
+/// screen/canvas-relative coordinates). Exactly `threshold` is a drag,
+/// not a click. A non-positive threshold never counts as a click.
+/// Squared-distance comparison — no `sqrt` needed.
+pub fn should_open(press_pos: (f32, f32), release_pos: (f32, f32), threshold: f32) -> bool {
+    if threshold <= 0.0 {
+        return false;
+    }
+    let dx = release_pos.0 - press_pos.0;
+    let dy = release_pos.1 - press_pos.1;
+    dx * dx + dy * dy < threshold * threshold
+}
+
 /// World→screen transform: `screen = world * scale + offset`, both in
 /// canvas-relative pixels. Copyable snapshot policy owned by the app;
 /// the canvas only reads it.
@@ -129,11 +156,26 @@ pub enum GraphEvent {
     Tick,
     /// The dragged node `idx` should move to the world position under
     /// the cursor at `pos` (convert with [`Viewport::to_world`], then
-    /// [`ForceLayout::set_position`]). Published on press-on-node and on
-    /// every move while dragging.
+    /// [`ForceLayout::set_position`]). Published once movement from the
+    /// press point exceeds [`CLICK_THRESHOLD_PX`] (i.e. the press becomes
+    /// a drag, not a click) and on every move while dragging. A press
+    /// released within the threshold publishes no `DragNode` at all —
+    /// see [`GraphEvent::OpenNode`].
     DragNode { idx: usize, pos: (f32, f32) },
-    /// Node drag ended (left button released while dragging).
+    /// Node drag ended (left button released while dragging). Not
+    /// published for a click: a click never started a drag, so there is
+    /// no `DragEnd` — it publishes [`GraphEvent::OpenNode`] instead.
     DragEnd,
+    /// The node `idx` was clicked: pressed on it and released (left
+    /// button) still within [`CLICK_THRESHOLD_PX`] of the press point
+    /// and still hitting the same node (same padded hit test as press).
+    /// Published on release, instead of `DragEnd`. The embedding app
+    /// decides what opening means (e.g. open the corresponding note);
+    /// `idx` is an index into `GraphData::nodes` — embedders must keep
+    /// their id mapping aligned with that order. No `DragNode` precedes
+    /// this event for a click, so embedders need no drag-state cleanup
+    /// for it beyond any `OpenNode`-specific handling.
+    OpenNode(usize),
     /// Pan press at canvas-relative `pos` (empty space). The app records
     /// `pos` as its pan reference.
     PanStart { pos: (f32, f32) },
@@ -153,11 +195,20 @@ pub enum GraphEvent {
 /// Transient interaction state owned by the canvas widget (the
 /// `Program::State`). `dragging` holds the dragged node index with **no
 /// grab offset** — the node centres under the cursor, matching the demo.
+/// `pressed`/`press_pos` hold a click candidate: a press on a node that
+/// has not (yet) become a drag. It is promoted to `dragging` on the
+/// first move beyond [`CLICK_THRESHOLD_PX`] from `press_pos` (clearing
+/// the candidate, so a later release can never publish `OpenNode`), or
+/// resolved as a click on release within the threshold.
 #[derive(Debug, Clone, Default)]
 pub struct CanvasState {
     pub hovered: Option<usize>,
     pub dragging: Option<usize>,
     pub panning_last: Option<Point>,
+    /// Node pressed but not yet dragged (click candidate), if any.
+    pub pressed: Option<usize>,
+    /// Canvas-relative press position for `pressed`.
+    pub press_pos: Option<Point>,
 }
 
 /// Borrowed snapshot the canvas draws and hit-tests. Rebuilt by the app
@@ -183,7 +234,7 @@ impl GraphCanvas<'_> {
         for (i, &p) in self.layout.positions().iter().enumerate() {
             let s = self.screen(p);
             let d = (s.x - rel.x).powi(2) + (s.y - rel.y).powi(2);
-            let r = node_radius(self.degrees.get(i).copied().unwrap_or(0)) + 6.0;
+            let r = node_radius(self.degrees.get(i).copied().unwrap_or(0)) + HIT_PADDING_PX;
             if d <= r * r && best.is_none_or(|(_, bd)| d < bd) {
                 best = Some((i, d));
             }
@@ -224,6 +275,29 @@ where
                     };
                     return Some(Action::publish(Message::from(ev)).and_capture());
                 }
+                if let (Some(idx), Some(start)) = (state.pressed, state.press_pos) {
+                    if should_open((start.x, start.y), (rel.x, rel.y), CLICK_THRESHOLD_PX) {
+                        // Still a click candidate: swallow the move, keep
+                        // the node highlighted, publish nothing yet.
+                        state.hovered = Some(idx);
+                        return Some(Action::request_redraw().and_capture());
+                    }
+                    // Threshold exceeded: promote the click candidate to
+                    // a drag. Clearing `pressed` here is what guarantees
+                    // a drag can never also publish OpenNode on release,
+                    // even if the pointer later returns near the press
+                    // point. From here on the node follows the cursor
+                    // exactly as before this feature.
+                    state.dragging = Some(idx);
+                    state.pressed = None;
+                    state.press_pos = None;
+                    state.hovered = Some(idx);
+                    let ev = GraphEvent::DragNode {
+                        idx,
+                        pos: (rel.x, rel.y),
+                    };
+                    return Some(Action::publish(Message::from(ev)).and_capture());
+                }
                 let hit = self.hit(rel);
                 let changed = hit != state.hovered;
                 state.hovered = hit;
@@ -233,15 +307,20 @@ where
                 let rel = cursor.position_in(bounds)?;
                 match self.hit(rel) {
                     Some(idx) => {
-                        state.dragging = Some(idx);
+                        // Click candidate only: record the press and
+                        // capture, but do not start dragging or publish
+                        // DragNode yet. Promotion to a drag happens in
+                        // CursorMoved once movement exceeds
+                        // CLICK_THRESHOLD_PX; a release within the
+                        // threshold publishes OpenNode instead.
+                        state.pressed = Some(idx);
+                        state.press_pos = Some(rel);
                         state.hovered = Some(idx);
-                        let ev = GraphEvent::DragNode {
-                            idx,
-                            pos: (rel.x, rel.y),
-                        };
-                        Some(Action::publish(Message::from(ev)).and_capture())
+                        Some(Action::request_redraw().and_capture())
                     }
                     None => {
+                        state.pressed = None;
+                        state.press_pos = None;
                         state.panning_last = Some(rel);
                         let ev = GraphEvent::PanStart {
                             pos: (rel.x, rel.y),
@@ -251,8 +330,34 @@ where
                 }
             }
             Event::Mouse(MouseEvent::ButtonReleased(Button::Left)) => {
+                // Resolve any click candidate first (cleared either way).
+                // A candidate that was promoted to a drag has already
+                // been cleared, so `pressed` here means "never dragged".
+                let pressed = state.pressed.take();
+                let press_pos = state.press_pos.take();
                 if state.dragging.take().is_some() {
                     Some(Action::publish(Message::from(GraphEvent::DragEnd)).and_capture())
+                } else if let (Some(idx), Some(start)) = (pressed, press_pos) {
+                    // Click iff still within the threshold of the press
+                    // point AND the release still hits the same node
+                    // under the same padded hit test used at press
+                    // (`node_radius` + HIT_PADDING_PX, via `hit`).
+                    let is_click = cursor.position_in(bounds).is_some_and(|rel| {
+                        self.hit(rel) == Some(idx)
+                            && should_open(
+                                (start.x, start.y),
+                                (rel.x, rel.y),
+                                CLICK_THRESHOLD_PX,
+                            )
+                    });
+                    if is_click {
+                        Some(
+                            Action::publish(Message::from(GraphEvent::OpenNode(idx)))
+                                .and_capture(),
+                        )
+                    } else {
+                        None
+                    }
                 } else if state.panning_last.take().is_some() {
                     Some(Action::publish(Message::from(GraphEvent::PanEnd)).and_capture())
                 } else {
@@ -436,5 +541,64 @@ mod tests {
         assert!(close(v.scale, 0.5), "scale {}", v.scale);
         assert_point_close(v.to_screen((400.0, 100.0)), (200.0, 125.0));
         assert_point_close(v.to_screen((0.0, 0.0)), (0.0, 75.0));
+    }
+
+    // -- click-vs-drag (`should_open` / hit radius) -------------------------
+    //
+    // The pure threshold decision is unit-tested here including the
+    // boundary. The widget event routing itself (press/move/release
+    // state transitions in `Program::update`) is not covered by unit
+    // tests — it needs a running iced app (CI compile check + manual
+    // click/drag/pan exercise).
+
+    #[test]
+    fn should_open_zero_and_small_movement() {
+        assert!(should_open((10.0, 10.0), (10.0, 10.0), CLICK_THRESHOLD_PX));
+        assert!(should_open((10.0, 10.0), (13.0, 14.0), CLICK_THRESHOLD_PX)); // dist 5 < 6
+        assert!(should_open((0.0, 0.0), (-3.0, 4.0), CLICK_THRESHOLD_PX)); // dist 5 < 6
+        assert!(should_open((0.0, 0.0), (5.0, 0.0), 6.0));
+    }
+
+    #[test]
+    fn should_open_exact_threshold_is_a_drag() {
+        // Boundary: distance == threshold does NOT open.
+        assert!(!should_open((0.0, 0.0), (6.0, 0.0), CLICK_THRESHOLD_PX));
+        assert!(!should_open((0.0, 0.0), (0.0, -6.0), CLICK_THRESHOLD_PX));
+        assert!(!should_open((0.0, 0.0), (7.0, 0.0), CLICK_THRESHOLD_PX));
+        assert!(!should_open((0.0, 0.0), (10.0, 10.0), CLICK_THRESHOLD_PX));
+    }
+
+    #[test]
+    fn should_open_nonpositive_threshold_never_opens() {
+        assert!(!should_open((1.0, 1.0), (1.0, 1.0), 0.0));
+        assert!(!should_open((1.0, 1.0), (1.0, 1.0), -1.0));
+    }
+
+    #[test]
+    fn click_threshold_is_6px() {
+        assert_eq!(CLICK_THRESHOLD_PX, 6.0);
+    }
+
+    #[test]
+    fn hit_uses_drawn_radius_plus_padding() {
+        // One degree-0 node at the world origin; identity viewport, so
+        // world == canvas-relative screen coords. Drawn radius is
+        // node_radius(0) == 4.0; hit radius adds HIT_PADDING_PX (6.0),
+        // i.e. 10.0. This locks the radius the release hit test reuses.
+        let data = GraphData::new(vec![crate::GraphNode::new("n0", "N0")], Vec::new());
+        let layout = ForceLayout::new(&data); // single node seeds at (0, 0)
+        let canvas = GraphCanvas {
+            data: &data,
+            layout: &layout,
+            degrees: &[0],
+            viewport: Viewport {
+                scale: 1.0,
+                offset: (0.0, 0.0),
+            },
+        };
+        assert_eq!(node_radius(0), 4.0);
+        assert_eq!(canvas.hit(Point::new(0.0, 0.0)), Some(0));
+        assert_eq!(canvas.hit(Point::new(9.0, 0.0)), Some(0)); // within 4 + 6
+        assert_eq!(canvas.hit(Point::new(11.0, 0.0)), None); // outside 4 + 6
     }
 }

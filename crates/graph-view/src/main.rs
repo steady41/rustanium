@@ -6,8 +6,11 @@
 //! subscription, and applies the widget's [`GraphEvent`]s.
 //!
 //! Interactions: drag a node to move it (the layout keeps running around
-//! it, the dragged node is pinned), drag empty space to pan, mouse wheel
-//! zooms around the cursor, hovered nodes get a pointer cursor.
+//! it, the dragged node is pinned), click a node (press+release without
+//! dragging) to "open" it — the demo has no note to open, so it records
+//! the label in `last_opened` and prints it to stderr — drag empty space
+//! to pan, mouse wheel zooms around the cursor, hovered nodes get a
+//! pointer cursor.
 //!
 //! Animation economy: the time subscription exists **only** while the
 //! layout is not settled or a gesture is active (see `subscription`).
@@ -55,6 +58,10 @@ struct App {
     /// Last canvas-relative pan position, for delta computation from the
     /// widget's absolute `Pan{pos}` events.
     pan_last: Option<(f32, f32)>,
+    /// Label of the last clicked node (`OpenNode`), for demo visibility.
+    /// The demo window title is a static string (see `main`), so this is
+    /// surfaced via `eprintln!` in `update` rather than the title bar.
+    last_opened: Option<String>,
 }
 
 fn boot() -> App {
@@ -84,6 +91,7 @@ fn boot() -> App {
         drag_world: (0.0, 0.0),
         panning: false,
         pan_last: None,
+        last_opened: None,
     }
 }
 
@@ -105,6 +113,18 @@ fn update(app: &mut App, message: AppMessage) {
             app.layout.set_position(idx, world);
         }
         AppMessage::Graph(GraphEvent::DragEnd) => app.dragging = None,
+        AppMessage::Graph(GraphEvent::OpenNode(idx)) => {
+            // Demo stand-in for "open this note": record + log the label.
+            // (A real embedding app would map idx -> note id here.)
+            let label = app
+                .data
+                .nodes
+                .get(idx)
+                .map(|n| format!("{} ({})", n.label, n.id))
+                .unwrap_or_else(|| format!("<no node at index {idx}>"));
+            app.last_opened = Some(label.clone());
+            eprintln!("graph demo: OpenNode({idx}) -> {label}");
+        }
         AppMessage::Graph(GraphEvent::PanStart { pos }) => {
             app.panning = true;
             app.pan_last = Some(pos);

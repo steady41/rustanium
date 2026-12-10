@@ -259,7 +259,8 @@ fn seed_position(i: usize, n: usize) -> (f32, f32) {
 pub mod widget;
 
 pub use widget::{
-    node_radius, CanvasState, GraphCanvas, GraphEvent, Viewport, LABEL_DEGREE, LABEL_ZOOM,
+    node_radius, should_open, CanvasState, GraphCanvas, GraphEvent, Viewport,
+    CLICK_THRESHOLD_PX, LABEL_DEGREE, LABEL_ZOOM,
 };
 
 #[cfg(test)]

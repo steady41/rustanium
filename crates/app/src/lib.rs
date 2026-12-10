@@ -992,6 +992,22 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 }
             }
             GraphEvent::DragEnd => app.graph_drag_idx = None,
+            GraphEvent::OpenNode(idx) => {
+                // Resolve against the graph snapshot the canvas drew;
+                // skip if a reindex already invalidated that snapshot.
+                if !app.graph_dirty {
+                    let id = app
+                        .graph_data
+                        .as_ref()
+                        .and_then(|data| data.nodes.get(idx))
+                        .map(|node| node.id.clone());
+                    if let Some(id) = id {
+                        if open_note(app, &id) {
+                            app.center = CenterMode::Editor;
+                        }
+                    }
+                }
+            }
             GraphEvent::PanStart { pos } => app.graph_pan_last = Some(pos),
             GraphEvent::Pan { pos } => {
                 if let Some(last) = app.graph_pan_last {
