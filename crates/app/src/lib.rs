@@ -7,11 +7,11 @@
 //! (polling reindex, no dialogs, graph node click does not open) are
 //! listed in WAVE2B_STAGE_A.md.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use editor_preview::{
     preview_view_linked, render_preview, to_format, MarkdownHighlighter, MarkdownSettings,
@@ -21,7 +21,7 @@ use graph_view::{ForceLayout, GraphData, GraphEvent, GraphNode, Viewport};
 use iced::keyboard::{self, key::Named, Key};
 use iced::widget::{button, column, container, pane_grid, row, scrollable, text, text_editor, text_input};
 use iced::{Alignment, Element, Fill, Subscription, Task, Theme};
-use markdown_index::{parse_note, HeadingInfo, Index};
+use markdown_index::{parse_note, HeadingInfo, Index, NoteId, ParsedNote};
 use switcher::{rank, Candidate, PaletteState, RecentNotes};
 use vault_core::{Vault, VaultEvent};
 
@@ -41,6 +41,7 @@ const LEFT_WIDTH: f32 = 240.0;
 const RIGHT_WIDTH: f32 = 260.0;
 const SEARCH_ID: iced::widget::Id = iced::widget::Id::new("rustanium-search");
 const EDITOR_ID: iced::widget::Id = iced::widget::Id::new("rustanium-editor");
+const GOTO_ID: iced::widget::Id = iced::widget::Id::new("rustanium-goto");
 const GRAPH_MIN_SCALE: f32 = 0.05;
 const GRAPH_MAX_SCALE: f32 = 8.0;
 const SEARCH_MAX_RESULTS: usize = 8;
@@ -59,6 +60,7 @@ picked up by the backlinks and tags panels on the right.
 - Ctrl+Shift+B toggles the inspector
 - Ctrl+E switches between editor and preview
 - Ctrl+O jumps to search (type to filter, arrows + Enter to open)
+- Ctrl+G goes to a line number, Ctrl+Shift+G shows the graph
 
 #welcome #guide
 ";
@@ -101,6 +103,12 @@ pub struct App {
     pub watcher: Option<Box<dyn std::any::Any + Send>>,
     pub files: Vec<String>,
     pub index: Index,
+    /// Last parse per note, keyed by the scan's (mtime, len) at parse
+    /// time. Lets `reindex` skip load+parse for unchanged notes
+    /// (PERF.md finding (b)). Memory: duplicates the parses `Index`
+    /// already stores — bounded by vault size, and parsed notes are
+    /// small next to the note texts they replace.
+    pub parsed_cache: HashMap<NoteId, (SystemTime, u64, ParsedNote)>,
     pub collapsed: HashSet<String>,
     pub status: String,
     // Editor.
@@ -122,6 +130,10 @@ pub struct App {
     // Quick switcher.
     pub search_query: String,
     pub search_focused: bool,
+    // Goto-line bar (Ctrl+G). Errors for invalid input go to the shared
+    // `status` field (existing convention), so no error field is needed.
+    pub goto_open: bool,
+    pub goto_query: String,
     pub palette: PaletteState,
     pub search_results: Vec<String>,
     pub tag_filter: Option<String>,
@@ -149,6 +161,14 @@ pub enum Message {
     SearchChanged(String),
     MoveSearchUp,
     MoveSearchDown,
+    /// Answer to a periodic `operation::is_focused(SEARCH_ID)` query
+    /// (iced 0.14 TextInput has no focus/blur callbacks): reconciles the
+    /// tracked `search_focused` flag with the widget's real focus state.
+    SearchFocusQueried(bool),
+    /// Answer to the on-demand focus query issued by an arrow key when
+    /// the tracked flag said "not focused" (mouse-click focus case):
+    /// applies the pending move iff the search input is actually focused.
+    SearchArrowQueried { focused: bool, up: bool },
     OpenSearchSelected,
     ClearSearch,
     OpenFile(String),
@@ -163,6 +183,11 @@ pub enum Message {
     RenameCurrent,
     DeleteCurrent,
     EditorAction(text_editor::Action),
+    /// Ctrl+G / goto-bar Close button: toggle the goto-line bar.
+    ToggleGoto,
+    GotoChanged(String),
+    /// Enter in the goto input, or the Jump button.
+    GotoSubmit,
     SaveNow,
     PollVault,
     AutosaveTick,
@@ -232,6 +257,7 @@ pub fn new() -> App {
         watcher,
         files: Vec::new(),
         index: Index::default(),
+        parsed_cache: HashMap::new(),
         collapsed: HashSet::new(),
         status: seed_error.or(vault_error).unwrap_or_default(),
         current_id: None,
@@ -245,6 +271,8 @@ pub fn new() -> App {
         current_heading_infos: Vec::new(),
         search_query: String::new(),
         search_focused: false,
+        goto_open: false,
+        goto_query: String::new(),
         palette: PaletteState::new(),
         search_results: Vec::new(),
         tag_filter: None,
@@ -317,26 +345,73 @@ fn seed_vault(path: &Path, seed: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Full rescan + reparse. MVP limit: rebuilt wholesale on any vault
-/// event (see PollVault), not incrementally.
+/// Cache-reuse predicate for one scanned note: reuse the cached
+/// parse only when both mtime and length match the entry stored at
+/// parse time. Length guards same-mtime rewrites (timestamp
+/// granularity); a same-size in-place rewrite inside one timestamp
+/// tick can still slip through — the watcher-event path
+/// (PERF.md finding (a)) is the authoritative fix for that residue.
+fn should_reuse(cached_mtime: SystemTime, cached_len: u64, mtime: SystemTime, len: u64) -> bool {
+    cached_mtime == mtime && cached_len == len
+}
+
+/// Full rescan, but parse only notes whose (mtime, len) changed
+/// since the last reindex (PERF.md finding (b)). Hits still pay
+/// `Index::upsert`'s internal clone of the cached parse — saving
+/// is the load + parse work, which dominates for unchanged notes.
+/// Scan stays O(N) stats (vault-core already stats per file for
+/// mtime); the extra per-note len stat below roughly doubles the
+/// stat count but stays far cheaper than read+parse on a hit.
 fn reindex(app: &mut App) {
     let Some(vault) = app.vault.clone() else {
         return;
     };
     match vault.scan() {
         Ok(infos) => {
+            // scan() sorts by id (vault-core); no re-sort here.
             app.files = infos.iter().map(|info| info.id.clone()).collect();
-            app.files.sort();
             app.index = Index::default();
-            for id in &app.files {
-                match vault.load(id) {
+            let mut seen: HashSet<&str> = HashSet::with_capacity(infos.len());
+            for info in &infos {
+                seen.insert(info.id.as_str());
+                // u64::MAX on stat failure forces a miss, falling
+                // through to load — which then registers the id if
+                // the file really is unreadable/gone.
+                let len = std::fs::metadata(vault.root().join(&info.id))
+                    .map(|m| m.len())
+                    .unwrap_or(u64::MAX);
+                let hit = app
+                    .parsed_cache
+                    .get(&info.id)
+                    .map(|(mtime, cached_len, _)| {
+                        should_reuse(*mtime, *cached_len, info.modified, len)
+                    })
+                    .unwrap_or(false);
+                if hit {
+                    if let Some((_, _, parsed)) = app.parsed_cache.get(&info.id) {
+                        let parsed = parsed.clone();
+                        app.index.upsert(&info.id, &parsed);
+                    }
+                    continue;
+                }
+                match vault.load(&info.id) {
                     Ok(text) => {
                         let parsed = parse_note(&text);
-                        app.index.upsert(id, &parsed);
+                        app.parsed_cache
+                            .insert(info.id.clone(), (info.modified, len, parsed.clone()));
+                        app.index.upsert(&info.id, &parsed);
                     }
-                    Err(_) => app.index.register(id),
+                    Err(_) => {
+                        // Register-only, exactly as before this
+                        // cache existed; also drop any stale entry
+                        // so it can never resurrect on a later hit.
+                        app.parsed_cache.remove(&info.id);
+                        app.index.register(&info.id);
+                    }
                 }
             }
+            // Prune entries for notes no longer scanned.
+            app.parsed_cache.retain(|id, _| seen.contains(id.as_str()));
             app.graph_dirty = true;
         }
         Err(e) => {
@@ -645,6 +720,60 @@ fn preview_link_action(resolved: Option<String>, target: &str) -> PreviewLinkAct
     }
 }
 
+/// Parse a 1-based human line number into a 0-based line index.
+/// Trims whitespace; rejects empty/non-digit input (signs and decimals
+/// included). `0` clamps to line 1 (documented decision). Values beyond
+/// `total_lines` clamp to the last line; accumulation saturates at
+/// `total_lines` so arbitrarily long digit strings cannot overflow.
+/// `total_lines == 0` (empty document) yields `None`.
+fn parse_goto_line(input: &str, total_lines: usize) -> Option<usize> {
+    if total_lines == 0 {
+        return None;
+    }
+    let s = input.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let cap = total_lines as u64;
+    let mut v: u64 = 0;
+    for b in s.bytes() {
+        v = v
+            .saturating_mul(10)
+            .saturating_add((b - b'0') as u64)
+            .min(cap);
+    }
+    let human_line = v.max(1).min(cap);
+    Some((human_line - 1) as usize)
+}
+
+/// Prefill text for the goto bar: the cursor's current 1-based line.
+fn goto_prefill(cursor_line0: usize) -> String {
+    cursor_line0.saturating_add(1).to_string()
+}
+
+/// Which action a Ctrl+G-family chord maps to. Plain Ctrl+G = goto-line
+/// (editor convention); Ctrl+Shift+G = graph (the a11y wave's plain-Ctrl+G
+/// ShowGraph binding moved to the shift variant so both stay reachable).
+/// The caller guarantees Ctrl is down; `is_g` is the
+/// `eq_ignore_ascii_case("g")` test on the Character key. Shift is
+/// decided first so the plain arm can never swallow the shift variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GotoGraphChord {
+    Goto,
+    Graph,
+}
+
+fn goto_graph_chord(shift: bool, is_g: bool) -> Option<GotoGraphChord> {
+    if !is_g {
+        return None;
+    }
+    Some(if shift {
+        GotoGraphChord::Graph
+    } else {
+        GotoGraphChord::Goto
+    })
+}
+
 /// Save a dirty current note first (aborting the switch if that
 /// fails), then load `id` into the editor.
 fn open_note(app: &mut App, id: &str) -> bool {
@@ -767,6 +896,22 @@ fn build_graph(app: &mut App) {
 // Update
 // ---------------------------------------------------------------------------
 
+/// Arrow-key gate for the quick switcher (existing policy, factored for
+/// tests): arrows navigate only while the search field is tracked as
+/// focused AND the query is non-empty. Empty-query recents are therefore
+/// intentionally not arrow-navigable in this wave.
+fn arrows_active(search_focused: bool, query_non_empty: bool) -> bool {
+    search_focused && query_non_empty
+}
+
+/// Reconcile the tracked search-focus flag with a widget-reported focus
+/// answer (`operation::is_focused`): the query result wins. Plain bool
+/// assignment — idempotent, so inference clears/sets racing a query
+/// response can never double-apply.
+fn reconcile_focus(flag: &mut bool, focused: bool) {
+    *flag = focused;
+}
+
 pub fn update(app: &mut App, message: Message) -> Task<Message> {
     let mut task = Task::none();
     match message {
@@ -800,15 +945,46 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             rebuild_search(app);
         }
         Message::MoveSearchUp => {
-            if app.search_focused && !app.search_query.is_empty() {
+            if arrows_active(app.search_focused, !app.search_query.is_empty()) {
                 let count = app.search_results.len();
                 app.palette.move_up(count);
+            } else {
+                // The tracked flag may be stale after a mouse click into
+                // the search field (iced 0.14 emits no focus event): ask
+                // the widget itself, then apply the pending move iff it
+                // is actually focused (see SearchArrowQueried arm).
+                task = iced::widget::operation::is_focused(SEARCH_ID)
+                    .map(|focused| Message::SearchArrowQueried { focused, up: true });
             }
         }
         Message::MoveSearchDown => {
-            if app.search_focused && !app.search_query.is_empty() {
+            if arrows_active(app.search_focused, !app.search_query.is_empty()) {
                 let count = app.search_results.len();
                 app.palette.move_down(count);
+            } else {
+                task = iced::widget::operation::is_focused(SEARCH_ID)
+                    .map(|focused| Message::SearchArrowQueried { focused, up: false });
+            }
+        }
+        Message::SearchFocusQueried(focused) => {
+            // Clear-only on this periodic path: a manual clear (open via
+            // Enter, Escape) must stick even though the widget may still
+            // be focused after Enter-open. Setting the flag true is
+            // reserved for the inference points (typing, Ctrl+O) and the
+            // on-demand arrow query below.
+            if !focused {
+                reconcile_focus(&mut app.search_focused, false);
+            }
+        }
+        Message::SearchArrowQueried { focused, up } => {
+            reconcile_focus(&mut app.search_focused, focused);
+            if arrows_active(app.search_focused, !app.search_query.is_empty()) {
+                let count = app.search_results.len();
+                if up {
+                    app.palette.move_up(count);
+                } else {
+                    app.palette.move_down(count);
+                }
             }
         }
         Message::OpenSearchSelected => {
@@ -853,7 +1029,14 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::ClearSearch => {
-            if app.search_focused || !app.search_query.is_empty() {
+            // Escape precedence (subscription maps Escape here
+            // unconditionally; gating lives in update): an open goto bar
+            // consumes the first Escape, then find bar (when that patch
+            // lands: goto > find > search), then the switcher clears.
+            if app.goto_open {
+                app.goto_open = false;
+                task = iced::widget::operation::focus(EDITOR_ID);
+            } else if app.search_focused || !app.search_query.is_empty() {
                 clear_search(app);
                 // Escape while searching: hand keyboard focus back to the
                 // editor so typing continues in the note (A11Y.md R5).
@@ -1034,6 +1217,14 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::EditorAction(action) => {
+            // Editor interaction implies the editor (not the search field)
+            // holds focus: clear the tracked search flag. Scroll is exempt
+            // (wheel-over-editor does not move keyboard focus). This is the
+            // blur inference for click-into-editor, since iced 0.14
+            // TextInput offers no focus/blur callbacks.
+            if !matches!(action, text_editor::Action::Scroll { .. }) {
+                app.search_focused = false;
+            }
             // No-current trap guard: with no note open, edit actions
             // are ignored entirely so dirty can never get stuck set
             // with nothing to save (which would block every switch).
@@ -1045,6 +1236,45 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                     app.dirty = true;
                     app.last_edit = Some(Instant::now());
                     refresh_derived(app);
+                }
+            }
+        }
+        Message::ToggleGoto => {
+            if app.goto_open {
+                app.goto_open = false;
+            } else if !app.search_focused {
+                // Don't steal the keyboard from the quick switcher while
+                // it is focused; once open, Ctrl+G toggles closed (above).
+                app.goto_open = true;
+                app.goto_query = goto_prefill(app.content.cursor().position.line);
+                task = iced::widget::operation::focus(GOTO_ID);
+            }
+        }
+        Message::GotoChanged(query) => {
+            app.goto_query = query;
+        }
+        Message::GotoSubmit => {
+            let total = app.content.text().lines().count();
+            match parse_goto_line(&app.goto_query, total) {
+                Some(line0) => {
+                    app.center = CenterMode::Editor;
+                    app.content.move_to(text_editor::Cursor {
+                        position: text_editor::Position {
+                            line: line0,
+                            column: 0,
+                        },
+                        selection: None,
+                    });
+                    app.goto_open = false;
+                    app.status = format!("line {}", line0 + 1);
+                    // Hand keyboard focus back to the editor (EDITOR_ID
+                    // landed with the a11y wave) so typing continues at
+                    // the jumped-to line.
+                    task = iced::widget::operation::focus(EDITOR_ID);
+                }
+                None => {
+                    // Keep the bar open; shared status field carries the error.
+                    app.status = "invalid line number".to_string();
                 }
             }
         }
@@ -1073,6 +1303,15 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::PollVault => {
+            // Periodic focus reconciliation (~500 ms via this poll): ask
+            // the search widget whether it is actually focused and let
+            // the answer correct the tracked flag. Task operations run
+            // against the widget tree; the reply arrives as
+            // SearchFocusQueried. (Only issued while a vault is open,
+            // matching the PollVault subscription gate; the on-demand
+            // arrow query in MoveSearchUp/Down covers the no-vault case.)
+            task = iced::widget::operation::is_focused(SEARCH_ID)
+                .map(Message::SearchFocusQueried);
             let mut drained = 0usize;
             let mut watcher_dead = false;
             if let Some(rx) = &app.vault_rx {
@@ -1199,6 +1438,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
 }
 
 /// Ctrl+B / Ctrl+Shift+B toggles, Ctrl+E preview, Ctrl+O search focus,
+/// Ctrl+G goto-line, Ctrl+Shift+G graph,
 /// Ctrl+Shift+D open-or-create today's daily note (our binding; Obsidian
 /// leaves its daily-note hotkey unbound by default).
 /// PollVault every 500ms while a vault is open; AutosaveTick every
@@ -1235,8 +1475,25 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                         if c.eq_ignore_ascii_case("n") && !modifiers.shift() {
                             return Some(Message::CreateNote);
                         }
-                        if c.eq_ignore_ascii_case("g") && !modifiers.shift() {
-                            return Some(Message::ShowGraph);
+                        // Ctrl+G chord split (see goto_graph_chord): the
+                        // shift variant is decided FIRST (inside the
+                        // helper) so plain Ctrl+G cannot swallow it.
+                        // Plain Ctrl+G = goto-line bar (editor convention;
+                        // deliberately not Ctrl+Enter — the editor inserts
+                        // a newline on any Enter chord). Ctrl+Shift+G =
+                        // graph (a11y wave's ShowGraph chord, moved to the
+                        // shift variant so both remain keyboard-reachable;
+                        // the header Graph button is unchanged). To swap
+                        // the assignment, flip the shift condition inside
+                        // goto_graph_chord — one place. Letters arrive as
+                        // Character, never Named.
+                        if let Some(chord) =
+                            goto_graph_chord(modifiers.shift(), c.eq_ignore_ascii_case("g"))
+                        {
+                            return Some(match chord {
+                                GotoGraphChord::Graph => Message::ShowGraph,
+                                GotoGraphChord::Goto => Message::ToggleGoto,
+                            });
                         }
                         if c.eq_ignore_ascii_case("s") && !modifiers.shift() {
                             return Some(Message::SaveNow);
@@ -1316,6 +1573,15 @@ fn ghost_button<'a>(
         .on_press_maybe(on_press)
 }
 
+/// Search focus tracking: iced 0.14 `TextInput` has no `on_focus`/
+/// `on_blur` builders (verified on docs.rs — builder methods are
+/// on_input/on_submit/on_paste et al. only), so `search_focused` is
+/// maintained by inference (Ctrl+O, typing, editor clicks) plus
+/// `operation::is_focused` query reconciliation. See the
+/// SearchFocusQueried/SearchArrowQueried update arms. The search input
+/// lives in the top bar, which is always rendered (sidebar toggles do
+/// not unmount it), so its widget-tree focus state persists across
+/// sidebar show/hide.
 fn top_bar(app: &App) -> Element<'_, Message> {
     row![
         ghost_button("Files", app.show_left, Some(Message::ToggleLeft)),
@@ -1554,6 +1820,12 @@ fn center_pane(app: &App) -> Element<'_, Message> {
             .into(),
         };
 
+        let body = if app.goto_open {
+            column![body, goto_bar(app)].height(Fill).into()
+        } else {
+            body
+        };
+
         pane_grid::Content::new(body).title_bar(title_bar)
     })
     .width(Fill)
@@ -1561,6 +1833,28 @@ fn center_pane(app: &App) -> Element<'_, Message> {
     .spacing(0)
     .on_drag(Message::PaneDragged)
     .on_resize(10, Message::PaneResized)
+    .into()
+}
+
+/// Bottom-of-centre-pane goto-line bar (Ctrl+G), mirroring the find-bar
+/// pattern: text input (Enter submits), Jump/Close buttons. Invalid input
+/// is reported via the shared status field and the bar stays open.
+fn goto_bar(app: &App) -> Element<'_, Message> {
+    row![
+        text("Go to line").size(13).color(TEXT_MUTED),
+        text_input("Go to line…", &app.goto_query)
+            .id(GOTO_ID)
+            .on_input(Message::GotoChanged)
+            .on_submit(Message::GotoSubmit)
+            .style(theme::search_style)
+            .padding([SPACE_4, SPACE_12])
+            .width(Fill),
+        ghost_button("Jump", false, Some(Message::GotoSubmit)),
+        ghost_button("Close", false, Some(Message::ToggleGoto)),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(SPACE_8)
+    .padding([SPACE_4, SPACE_8])
     .into()
 }
 
@@ -1907,5 +2201,102 @@ mod tests {
             infos,
             vec![HeadingInfo { title: "Ghost".to_string(), line_no: 1, level: 1 }]
         );
+    }
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn reuse_when_mtime_and_len_match() {
+        assert!(should_reuse(at(10), 42, at(10), 42));
+    }
+
+    #[test]
+    fn miss_when_len_differs_at_same_mtime() {
+        assert!(!should_reuse(at(10), 42, at(10), 43));
+    }
+
+    #[test]
+    fn miss_when_mtime_differs_at_same_len() {
+        assert!(!should_reuse(at(10), 42, at(11), 42));
+    }
+
+    #[test]
+    fn parse_goto_line_table() {
+        // (input, total_lines, expected 0-based index)
+        let cases: &[(&str, usize, Option<usize>)] = &[
+            ("1", 120, Some(0)),
+            ("120", 120, Some(119)),
+            ("9999", 120, Some(119)), // clamps to last line
+            ("0", 120, Some(0)),      // decided: 0 clamps to line 1
+            (" 42 ", 120, Some(41)),  // whitespace trimmed
+            ("1", 1, Some(0)),
+            ("2", 1, Some(0)), // clamps to the only line
+            ("", 120, None),
+            ("   ", 120, None),
+            ("abc", 120, None),
+            ("-3", 120, None),
+            ("1.5", 120, None),
+            ("12a", 120, None),
+            ("99999999999999999999", 120, Some(119)), // saturates, no overflow
+            ("5", 0, None),                           // empty document
+        ];
+        for (input, total, expected) in cases {
+            assert_eq!(
+                parse_goto_line(input, *total),
+                *expected,
+                "input={input:?} total={total}"
+            );
+        }
+    }
+
+    #[test]
+    fn goto_prefill_is_one_based() {
+        assert_eq!(goto_prefill(0), "1");
+        assert_eq!(goto_prefill(41), "42");
+        assert_eq!(goto_prefill(119), "120");
+    }
+
+    #[test]
+    fn goto_graph_chord_plain_and_shift() {
+        // Plain Ctrl+G (no shift) = goto-line; Ctrl+Shift+G = graph.
+        assert_eq!(goto_graph_chord(false, true), Some(GotoGraphChord::Goto));
+        assert_eq!(goto_graph_chord(true, true), Some(GotoGraphChord::Graph));
+    }
+
+    #[test]
+    fn goto_graph_chord_other_keys_none() {
+        assert_eq!(goto_graph_chord(false, false), None);
+        assert_eq!(goto_graph_chord(true, false), None);
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+
+    #[test]
+    fn arrows_active_truth_table() {
+        // Only (focused, non-empty query) navigates; every other
+        // combination is inert (existing quick-switcher policy).
+        assert!(arrows_active(true, true));
+        assert!(!arrows_active(true, false));
+        assert!(!arrows_active(false, true));
+        assert!(!arrows_active(false, false));
+    }
+
+    #[test]
+    fn reconcile_focus_query_result_wins() {
+        let mut flag = false;
+        reconcile_focus(&mut flag, true);
+        assert!(flag);
+        // Idempotent: a duplicate/late answer changes nothing.
+        reconcile_focus(&mut flag, true);
+        assert!(flag);
+        reconcile_focus(&mut flag, false);
+        assert!(!flag);
+        reconcile_focus(&mut flag, false);
+        assert!(!flag);
     }
 }
