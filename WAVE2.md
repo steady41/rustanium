@@ -323,3 +323,118 @@ Update: `notes-wave1/perf-cache-patch/perf-cache.patch` ready
 disjoint from the last-saved snapshot sites) — queue after the
 review fixes, before/after content-search at orchestrator
 sequencing; re-review hunks if incremental PollVault lands first.
+
+## Wave 3 (integrator G resume session) — PAUSED snapshot 2026-12-10
+
+Frozen on orchestrator pause order (user pausing dev; tokens low).
+This section is the durable resume record (mirrored at
+`notes-wave1/PAUSED.md`). No local cargo was run this session.
+
+- **HEAD at pause: `0a3f161`** ("wave3 fix: cluster5 extra closing
+  brace…", pushed, tree clean before this docs commit; HEAD after
+  this commit = the docs commit itself). Branch `main` ==
+  `origin/main`.
+- **Last CI runs:** CI `48498461904` on `0a3f161` — **failure**
+  (cluster5 compile errors, below); cargo-audit `48498461929` on
+  same HEAD — **success** (6 informational warnings). Last green
+  CI: `48497912103` on `cb61e62` (success); `48497587133` on
+  `35de2f1` success; `48497346557` on `5d5c24b` success.
+
+### Applied this session, in order
+
+| Commit | Patch | CI run |
+|---|---|---|
+| `5d5c24b` | ci-wave (job timeouts 30/15 + pin `dtolnay/rust-toolchain` to SHA `e3de266…`; `notes-wave1/ci-wave/ci-wave.patch`, check PASS at `e41f7d1`) | 48497346557 success |
+| `35de2f1` | stats-panel (Phase 6.3 app half; ported from `app-cluster4-port/scratch` commit `0de8828`, applied clean check-PASS) | 48497587133 success |
+| `cb61e62` | app-cluster4 remainder (home-dashboard 3.14, home-today 3.15, tag-browser 3.16; from `app-cluster4-port/app-cluster4-rebased.patch` — selection-stats 3.9 already landed at `e41f7d1` by previous integrator, so its 2 status_bar hunks skipped as rejects and duplicated EOF tests deduped; 82 app tests) | 48497912103 success |
+| `ebe5f81` | app-cluster5 (unresolved-dashboard 3.17, list-continuation 3.19, zen-mode 3.20 Ctrl+Shift+. , content-search 4.1; per-commit ports extracted from `preport-wave11/scratch-w11` commits `b4ccf4a`/`0cdda07`/`11f5b0b`/`9cde417`, Esc tier settled goto>zen>context>search inside ClearSearch under the shortcuts prelude; 100 app tests by grep) | 48498276049 **failure** |
+| `0a3f161` | wave3 fix: cluster5 extra closing brace at EOF `mod tests` | 48498461904 **failure** (next error class) |
+
+### MID-FLIGHT / BROKEN at HEAD — exact resume fix (cluster5, fix push #2)
+
+CI 48498461904 errors (all in `crates/app/src/lib.rs`):
+
+1. `E0515` at lib.rs:4021 (`right_inspector`): the unresolved
+   section builds `column![section_header(&format!("Unresolved ({})", app.unresolved_total))…]`
+   — the `format!` temporary is borrowed by the returned element.
+   Fix: bind the header string to a `let` before the `column!`
+   (or build the column via `.push(section_header(&text))` on a
+   variable) so the temporary lives appropriately; section_header
+   takes `&str`.
+2. `E0425` in tests: helper fns `fixture_index` (used lib.rs:5206,
+   5224), `hit` and `note` (content-search `merge_results` tests,
+   ~5369+) are not in scope — their definitions from the scratch
+   stack (`preport-wave11/scratch-w11` @ `9cde417` test section)
+   were not ported. Fix: add those three helpers inside the main
+   `mod tests` (verbatim from scratch `9cde417`), no test bodies
+   changed otherwise.
+
+Then: push fix, `gh run watch` the CI run, expect green (budget:
+~2 fix pushes used of ~4 for cluster5: brace fix was #1).
+
+### Relayed patches recorded, NOT yet applied (in resume order)
+
+1. **create-debounce** (`notes-wave1/create-debounce-patch/`,
+   +49/−8, base `cb61e62`): 500 ms UX guard on `CreateNote`
+   (`create_allowed()` + `App.last_create_at`), all 3 senders
+   covered. Root-cause verdict relayed: manual rapid clicks, not a
+   loop (iced button publishes once on release; Ctrl+N behind
+   `repeat:false`). Apply hunks 1–4, insert the 1 test manually at
+   end of current `mod tests` (hunk 5 placement stale). Gate:
+   `cargo test -p app create_allowed_debounce_window`.
+2. **local-date** (`notes-wave1/local-date-patch/`, +314/−23 vs
+   `35de2f1`, apply-check PASS vs `ebe5f81`; re-check vs then-HEAD):
+   local-time `today_id`/`{{time}}` via std-only `localtime_r` FFI;
+   UTC pure fns kept as fallbacks. ⚠️ flagged deviation: Windows
+   uses `FileTimeToSystemTime` (no epoch input to `GetLocalTime`) —
+   integrator decision in its `LOCAL_DATE.md`; note the
+   `cfg(windows)` branch needs a Windows build to verify (CI here
+   is Linux-only). Fixes phantom-next-day daily note root cause.
+3. **session-gating** (prep launched by orchestrator, not yet on
+   disk at pause): apply when it lands. Root cause verified
+   read-only at `0a3f161`: `lib.rs:516`
+   `app.collapsed = restored_collapsed(&session.collapsed, &app.files)`
+   is **ungated** by vault — must be gated on
+   `same_vault_path(...)` like the note restore at `:517` (which IS
+   gated: canonicalizes both paths at `:728` + `files.contains`).
+   `restored_collapsed` (`:749`) already intersects with current
+   folders, so cross-vault leak needs only the same-vault gate.
+4. **single-instance guard** (prep launched; queue AFTER
+   session-gating): lock file in state dir; QA collisions of two
+   live instances racing `session.txt` observed in LIVE3.
+
+### QA LIVE3 verdicts recorded (runs 48490932742 / 48497346557 / 48497587133)
+
+- Corrected NON-defects (do not chase): status "vault" label is the
+  literal folder name of QA copies and is correct; `vault_label`
+  grep = 0 at HEAD → vault-size app half (Phase 6.8) not landed,
+  size segment is a queue item, not wiring bug. Sel segment absent
+  with no selection = expected. Words-goal absent (no goal
+  frontmatter) = expected. Tag counts life(3)/weekly(2) correct
+  via frontmatter+inline (fixture ground truth agrees).
+- Confirmed real: stale session leak (#1 above; collapsed ungated),
+  duplicate-instance collision (no single-instance guard).
+- Preserve positives: stats panel live+correct (Notes 25 · Links
+  122 · Unresolved 2 · Tags 10), backlinks/outgoing/tags/outline
+  live, no unattended file creation, no seeds into pre-existing
+  copies, Cyrillic tree correct, log clean.
+
+### Resume queue after the cluster5 fix (exact first steps)
+
+1. Fix cluster5 errors above → push → CI green.
+2. create-debounce → local-date (small commits, CI each).
+3. session-gating patch (when prepped) → single-instance patch.
+4. app-cluster6 (search-hit-jump, unlinked-panel, app-find,
+   replace-in-note; per-commit ports in `preport-wave11/scratch-w11`
+   `1a34133`/`d57e393`/`b39d8c8`/`befbf5d`, Esc goto>replace>find>
+   zen>context>search).
+5. wave11 trio (`preport-wave11/rebased/`: app-word-highlight,
+   palette, app-local-graph).
+6. Phase 5 app wiring, Phase 6 panels, settings chain WITHOUT
+   settings-storage (deferred), Phase 8 theme-design+design-wiring.
+7. docs-wave commit with the 4 stale-spot fixes (daily 36bd03f,
+   preview-links/preview-click, graph-open 41b3f85, outline-jump
+   390e5c0 lines), `[skip ci]`.
+8. window-icon (wave6 rebased), zip-backup; deferred unchanged
+   (tabs chain, vault-picker chain, settings-storage, zip-restore,
+   typewriter-exact).
