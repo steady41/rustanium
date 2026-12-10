@@ -11,19 +11,18 @@
 //! `lib.rs`'s `Message::Graph` arm, mirroring E's demo `update`.
 
 use graph_view::{ForceLayout, GraphCanvas, GraphData, Viewport};
-use iced::widget::canvas;
 use iced::{Element, Fill};
 
 use crate::Message;
 
 /// Build the graph canvas element from borrowed app state.
-pub fn canvas<'a>(
+pub fn graph_canvas<'a>(
     data: &'a GraphData,
     layout: &'a ForceLayout,
     degrees: &'a [usize],
     viewport: Viewport,
 ) -> Element<'a, Message> {
-    canvas::canvas(GraphCanvas {
+    iced::widget::canvas(GraphCanvas {
         data,
         layout,
         degrees,

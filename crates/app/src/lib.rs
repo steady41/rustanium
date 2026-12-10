@@ -507,7 +507,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::ToggleFolder(path) => {
-            if !app.collapsed.swap_remove(&path) {
+            if !app.collapsed.remove(&path) {
                 app.collapsed.insert(path);
             }
         }
@@ -892,7 +892,7 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
 
     let mut parts = column![]
         .spacing(SPACE_8)
-        .padding([SPACE_12, 0]);
+        .padding([SPACE_12, 0.0]);
 
     // Quick-switcher dropdown at the top of the sidebar (under the topbar).
     let show_dropdown =
@@ -978,7 +978,7 @@ fn center_pane(app: &App) -> Element<'_, Message> {
 
         let body: Element<'_, Message> = match app.center {
             CenterMode::Graph => match (&app.graph_data, &app.graph_layout) {
-                (Some(data), Some(layout)) => graph_adapter::canvas(
+                (Some(data), Some(layout)) => graph_adapter::graph_canvas(
                     data,
                     layout,
                     &app.graph_degrees,
@@ -1009,7 +1009,6 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                     .placeholder("Write markdown…")
                     .on_action(Message::EditorAction)
                     .highlight_with::<MarkdownHighlighter>(MarkdownSettings, to_format)
-                    .width(Fill)
                     .height(Fill),
             )
             .padding(SPACE_12)
