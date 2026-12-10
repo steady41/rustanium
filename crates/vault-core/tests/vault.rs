@@ -336,3 +336,106 @@ fn create_unique_without_md_extension_appends_at_end() {
         "plain 2"
     );
 }
+
+// -- Symlink containment (security fix): a symlinked dir/file inside the
+// vault must not let vault operations escape the vault root. Unix-only
+// because the tests create real symlinks. --
+
+#[cfg(unix)]
+fn assert_invalid_input<T: std::fmt::Debug>(result: io::Result<T>) {
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+#[cfg(unix)]
+fn symlinked_dir_escape_is_rejected_and_external_file_untouched() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let vault = vault_with_note(&root, "ok.md", "ok");
+
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("evil.md"), "outside-original").unwrap();
+    symlink(outside.path(), root.join("link")).unwrap();
+
+    // Load through the symlinked dir.
+    assert_invalid_input(vault.load(&"link/evil.md".to_string()));
+    // Save over an existing external file, and save a new external file
+    // (nearest-existing-ancestor check) — neither must touch the outside dir.
+    assert_invalid_input(vault.save(&"link/evil.md".to_string(), "hacked"));
+    assert_invalid_input(vault.save(&"link/new.md".to_string(), "hacked"));
+    assert!(!outside.path().join("new.md").exists());
+    // Create through the symlinked dir.
+    assert_invalid_input(vault.create(&"link/created.md".to_string()));
+    assert!(!outside.path().join("created.md").exists());
+    // Delete through the symlinked dir.
+    assert_invalid_input(vault.delete(&"link/evil.md".to_string()));
+    // Rename out of the symlinked dir, and into it.
+    assert_invalid_input(vault.rename(&"link/evil.md".to_string(), &"moved.md".to_string()));
+    assert_invalid_input(vault.rename(&"ok.md".to_string(), &"link/moved.md".to_string()));
+
+    // The external file and the untouched in-vault note are unchanged.
+    assert_eq!(
+        fs::read_to_string(outside.path().join("evil.md")).unwrap(),
+        "outside-original"
+    );
+    assert!(!outside.path().join("moved.md").exists());
+    assert_eq!(vault.load(&"ok.md".to_string()).unwrap(), "ok");
+}
+
+#[test]
+#[cfg(unix)]
+fn symlinked_file_to_outside_is_rejected_on_load_save_and_delete() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let vault = vault_with_note(&root, "ok.md", "ok");
+
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("secret.md");
+    fs::write(&outside_file, "outside-original").unwrap();
+    // Behavior change (security fix): symlinked files pointing outside the
+    // vault were previously loadable; they are now rejected like any other
+    // escape. The link itself is left in place.
+    symlink(&outside_file, root.join("linked.md")).unwrap();
+
+    assert_invalid_input(vault.load(&"linked.md".to_string()));
+    assert_invalid_input(vault.save(&"linked.md".to_string(), "hacked"));
+    assert_invalid_input(vault.delete(&"linked.md".to_string()));
+
+    assert_eq!(fs::read_to_string(&outside_file).unwrap(), "outside-original");
+    assert!(fs::symlink_metadata(root.join("linked.md")).is_ok());
+}
+
+#[test]
+#[cfg(unix)]
+fn symlinked_file_to_inside_vault_still_loads() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let vault = vault_with_note(&root, "real/target.md", "inside");
+
+    symlink(root.join("real/target.md"), root.join("alias.md")).unwrap();
+
+    assert_eq!(vault.load(&"alias.md".to_string()).unwrap(), "inside");
+    // scan() is unchanged by the fix: symlinked .md files are still listed.
+    assert!(ids(&vault.scan().unwrap()).contains(&"alias.md"));
+}
+
+#[test]
+fn save_into_new_subdirs_inside_vault_still_works() {
+    // Ancestor logic: none of `brand/new/deep` exists yet, so containment is
+    // proven from the vault root and the save proceeds normally.
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+
+    vault
+        .save(&"brand/new/deep/note.md".to_string(), "nested")
+        .unwrap();
+
+    assert_eq!(vault.load(&"brand/new/deep/note.md".to_string()).unwrap(), "nested");
+    assert!(dir.path().join("brand/new/deep/note.md").exists());
+}

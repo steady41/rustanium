@@ -35,7 +35,12 @@ pub struct NoteInfo {
 
 #[derive(Debug, Clone)]
 pub struct Vault {
+    /// Vault root as given by the caller (returned by [`Vault::root`]).
     root: PathBuf,
+    /// Canonicalized [`Vault::root`], used only for symlink containment
+    /// checks in `resolve`. If canonicalization failed in `open` this
+    /// falls back to the given root (see `open`).
+    root_canonical: PathBuf,
 }
 
 fn invalid_input(message: &'static str) -> io::Error {
@@ -46,6 +51,22 @@ fn is_md(path: &Path) -> bool {
     path.extension()
         .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("md"))
         .unwrap_or(false)
+}
+
+/// Component-wise containment test: `path` equals `root` or lies beneath
+/// it. (Component comparison, not string prefix, so `/vault-evil` is not
+/// inside `/vault`.)
+fn path_is_within(root: &Path, path: &Path) -> bool {
+    let mut root_components = root.components();
+    let mut path_components = path.components();
+    loop {
+        match (root_components.next(), path_components.next()) {
+            (None, _) => return true,
+            (Some(_), None) => return false,
+            (Some(expected), Some(actual)) if expected == actual => {}
+            _ => return false,
+        }
+    }
 }
 
 /// Build a [`NoteId`] from a path relative to `root` (forward slashes).
@@ -64,13 +85,23 @@ fn relative_id(root: &Path, path: &Path) -> Option<NoteId> {
 
 impl Vault {
     /// Open the vault at `root`. Errors if `root` is missing or not a directory.
+    ///
+    /// Stores both the given root (returned by [`Vault::root`], used to build
+    /// note paths) and its canonicalized form, which `resolve` uses to check
+    /// that symlink targets still land inside the vault.
     pub fn open(root: &Path) -> io::Result<Vault> {
         let meta = fs::metadata(root)?;
         if !meta.is_dir() {
             return Err(invalid_input("vault root is not a directory"));
         }
+        // `metadata` above succeeded, so canonicalize should too; fall back
+        // to the given root rather than failing `open` if it somehow does not
+        // (e.g. the root was removed concurrently), matching the watcher's
+        // existing fallback in `watch`.
+        let root_canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         Ok(Vault {
             root: root.to_path_buf(),
+            root_canonical,
         })
     }
 
@@ -305,7 +336,11 @@ impl Vault {
     }
 
     /// Resolve `id` to a path inside the vault, rejecting absolute ids and
-    /// any `..` segment (split on both `/` and `\`).
+    /// any `..` segment (split on both `/` and `\`), and rejecting ids whose
+    /// canonical target escapes the vault root through a symlink (see
+    /// `check_contained`). The returned path is the non-canonical candidate
+    /// built from the given root, preserving pre-existing path semantics for
+    /// contained paths.
     fn resolve(&self, id: &NoteId) -> io::Result<PathBuf> {
         if id.is_empty() {
             return Err(invalid_input("empty note id"));
@@ -334,7 +369,66 @@ impl Vault {
         if resolved == self.root {
             return Err(invalid_input("empty note id"));
         }
+        self.check_contained(&resolved)?;
         Ok(resolved)
+    }
+
+    /// Verify `candidate` (already lexically inside the vault) also stays
+    /// inside after symlink resolution, compared components-wise against the
+    /// canonical vault root.
+    ///
+    /// For an existing target the target itself is canonicalized — so a
+    /// symlinked file/dir pointing outside is rejected, while one pointing
+    /// elsewhere inside the vault is allowed. For a not-yet-existing target
+    /// (save/create/rename-to into new subdirs) the nearest existing ancestor
+    /// is canonicalized and the remaining segments re-joined, so creating
+    /// `new/deep/note.md` in a plain vault still works, but creating through
+    /// a symlinked subdir that points outside is rejected.
+    ///
+    /// A dangling symlink encountered while climbing to that ancestor cannot
+    /// be verified (its target does not exist yet and a later `create_dir_all`
+    /// could materialize it anywhere), so it is rejected as escaping. This is
+    /// a deliberate behavior change: previously such ids reached the
+    /// filesystem and typically failed with `NotFound` (load) or operated on
+    /// the link itself (save/delete).
+    fn check_contained(&self, candidate: &Path) -> io::Result<()> {
+        let mut probe = candidate.to_path_buf();
+        // Segments climbed past because they do not exist yet, kept in path
+        // order (each newly climbed segment is inserted at the front).
+        let mut suffix: Vec<PathBuf> = Vec::new();
+        loop {
+            match fs::canonicalize(&probe) {
+                Ok(canonical) => {
+                    let mut effective = canonical;
+                    for segment in &suffix {
+                        effective.push(segment);
+                    }
+                    if path_is_within(&self.root_canonical, &effective) {
+                        return Ok(());
+                    }
+                    return Err(invalid_input("note id escapes the vault root"));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // Fail closed on a dangling symlink: `canonicalize`
+                    // cannot prove where it points, and it may not exist.
+                    let is_dangling_symlink = fs::symlink_metadata(&probe)
+                        .map(|meta| meta.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if is_dangling_symlink {
+                        return Err(invalid_input("note id escapes the vault root"));
+                    }
+                    let Some(name) = probe.file_name().map(|name| PathBuf::from(name)) else {
+                        return Err(invalid_input("note id escapes the vault root"));
+                    };
+                    suffix.insert(0, name);
+                    let Some(parent) = probe.parent() else {
+                        return Err(invalid_input("note id escapes the vault root"));
+                    };
+                    probe = parent.to_path_buf();
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
