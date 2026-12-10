@@ -5428,7 +5428,6 @@ mod tests {
         assert!(merge_results(vec!["a.md".into()], vec![hit("a.md", 1, "x")], 0, 0).is_empty());
     }
 }
-}
 
 #[cfg(test)]
 mod focus_tests {
