@@ -490,10 +490,10 @@ fn apply_template_vars(
 /// (A pre-existing but unreadable/non-UTF-8 file slips past the load
 /// probe and would be overwritten by the template; accepted edge.)
 fn create_today_note(vault: &Vault, daily_id: &str) -> std::io::Result<()> {
-    let Ok(template) = vault.load(DAILY_TEMPLATE_ID) else {
-        return vault.create(daily_id);
+    let Ok(template) = vault.load(&DAILY_TEMPLATE_ID.to_string()) else {
+        return vault.create(&daily_id.to_string());
     };
-    if vault.load(daily_id).is_ok() {
+    if vault.load(&daily_id.to_string()).is_ok() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "daily note already exists",
@@ -501,7 +501,7 @@ fn create_today_note(vault: &Vault, daily_id: &str) -> std::io::Result<()> {
     }
     let stem = daily_id.strip_suffix(".md").unwrap_or(daily_id);
     let substituted = apply_template_vars(&template, daily_id, stem, now_unix_secs());
-    vault.save(daily_id, &substituted)
+    vault.save(&daily_id.to_string(), &substituted)
 }
 
 // ---------------------------------------------------------------------------
