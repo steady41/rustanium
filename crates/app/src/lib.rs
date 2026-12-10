@@ -3239,6 +3239,30 @@ fn line_col_label(line1: usize, col1: usize) -> String {
     format!("Ln {line1}, Col {col1}")
 }
 
+/// `(chars, words)` of a selection. Words use `split_whitespace` — the
+/// exact semantics of the status bar's whole-note word count, so the two
+/// counts stay comparable. Chars are Unicode scalar values.
+fn selection_stats(selected: &str) -> (usize, usize) {
+    (
+        selected.chars().count(),
+        selected.split_whitespace().count(),
+    )
+}
+
+/// `"Sel {chars} chars · {words} words"` with singular forms for 1
+/// (`"Sel 1 char · 1 word"`); None for an empty selection string.
+/// Whitespace-only selections still label (chars > 0, words == 0): the
+/// user did select something, and 0 words is the honest count.
+fn selection_label(selected: &str) -> Option<String> {
+    if selected.is_empty() {
+        return None;
+    }
+    let (chars, words) = selection_stats(selected);
+    let char_word = if chars == 1 { "char" } else { "chars" };
+    let word_word = if words == 1 { "word" } else { "words" };
+    Some(format!("Sel {chars} {char_word} · {words} {word_word}"))
+}
+
 fn status_bar(app: &App) -> Element<'_, Message> {
     let vault_name = app
         .vault_path
@@ -3279,19 +3303,35 @@ fn status_bar(app: &App) -> Element<'_, Message> {
         ("no note open", TEXT_MUTED)
     };
 
-    row![
+    // Selection stats segment: Editor mode only (in Preview the segment
+    // hides even though the Content selection persists underneath).
+    // Hidden entirely when nothing is selected.
+    let sel_label = if app.current_id.is_some() && app.center == CenterMode::Editor {
+        app.content.selection().and_then(|s| selection_label(&s))
+    } else {
+        None
+    };
+
+    let mut bar = row![
         text(vault_name).size(12).color(TEXT_MUTED),
         text(format!("{} notes", app.files.len())).size(12).color(TEXT_MUTED),
         text(format!("{words} words")).size(12).color(TEXT_MUTED),
         text(ln_col).size(12).color(TEXT_MUTED),
-        text(state_text).size(12).color(state_color),
-        text(app.status.clone()).size(12).color(TEXT_MUTED).width(Fill),
-        text("local vault").size(12).color(TEXT_MUTED),
-        button(text("Shortcuts").size(12))
-            .style(theme::nav_button_style(false))
-            .padding([SPACE_4, SPACE_8])
-            .on_press(Message::ToggleShortcuts),
-    ]
+    ];
+    if let Some(sel) = sel_label {
+        bar = bar.push(text(sel).size(12).color(TEXT_MUTED));
+    }
+    let bar = bar
+        .push(text(state_text).size(12).color(state_color))
+        .push(text(app.status.clone()).size(12).color(TEXT_MUTED).width(Fill))
+        .push(text("local vault").size(12).color(TEXT_MUTED))
+        .push(
+            button(text("Shortcuts").size(12))
+                .style(theme::nav_button_style(false))
+                .padding([SPACE_4, SPACE_8])
+                .on_press(Message::ToggleShortcuts),
+        );
+    bar
     .spacing(SPACE_24)
     .padding([SPACE_4, SPACE_12])
     .height(28)
@@ -4202,5 +4242,35 @@ mod focus_tests {
         assert!(!flag);
         reconcile_focus(&mut flag, false);
         assert!(!flag);
+    }
+
+    #[test]
+    fn selection_stats_counts_chars_and_words() {
+        assert_eq!(selection_stats("hello world"), (11, 2));
+        assert_eq!(selection_stats(""), (0, 0));
+        assert_eq!(selection_stats("   "), (3, 0));
+        // split_whitespace semantics == whole-note word count semantics.
+        assert_eq!(selection_stats("  spaced   out  "), (16, 2));
+        assert_eq!(selection_stats("one\ntwo\nthree"), (13, 3));
+        // Chars are scalar values: emoji counts once.
+        assert_eq!(selection_stats("a😀 b"), (4, 2));
+    }
+
+    #[test]
+    fn selection_label_pluralization_and_empty() {
+        assert_eq!(selection_label(""), None);
+        assert_eq!(
+            selection_label("x").as_deref(),
+            Some("Sel 1 char · 1 word")
+        );
+        assert_eq!(
+            selection_label("hello world").as_deref(),
+            Some("Sel 11 chars · 2 words")
+        );
+        // Whitespace-only still labels: something WAS selected.
+        assert_eq!(
+            selection_label("   ").as_deref(),
+            Some("Sel 3 chars · 0 words")
+        );
     }
 }
