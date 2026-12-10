@@ -851,7 +851,8 @@ mod tests {
         let html = render_html_with_assets(md, |_| Some(vec![1, 2, 3]));
         assert!(html.contains("<a href=\"pic.png\">link</a>"), "{html}");
         assert!(html.contains("href=\"doc.pdf\""), "{html}");
-        assert!(html.contains("src=&quot;pic.png&quot;"), "{html}");
+        // pulldown-cmark escapes <>& in text but leaves quotes raw.
+        assert!(html.contains("src=\"pic.png\""), "{html}");
         assert!(!html.contains("data:image"), "{html}");
     }
 
@@ -859,7 +860,7 @@ mod tests {
     fn with_assets_escaped_img_in_code_block_untouched() {
         let md = "```\n<img src=\"pic.png\">\n```\n";
         let html = render_html_with_assets(md, |_| Some(vec![1, 2, 3]));
-        assert!(html.contains("&lt;img src=&quot;pic.png&quot;&gt;"), "{html}");
+        assert!(html.contains("&lt;img src=\"pic.png\"&gt;"), "{html}");
         assert!(!html.contains("data:image"), "{html}");
     }
 

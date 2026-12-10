@@ -1248,11 +1248,15 @@ after fence **yes**
                 (7..8, MdHighlight::Plain),
             ]
         );
-        // Inside inline code.
+        // Inside inline code: "`code`" — needle "cod" is at bytes 1..4.
         let code = overlay("`code`", "cod");
         assert_eq!(
             code,
-            vec![(0..3, MdHighlight::SearchMatch), (3..6, MdHighlight::Code)]
+            vec![
+                (0..1, MdHighlight::Code),
+                (1..4, MdHighlight::SearchMatch),
+                (4..6, MdHighlight::Code),
+            ]
         );
     }
 
