@@ -187,6 +187,10 @@ pub fn local_graph_depth(data: &GraphData, center: usize, depth: usize) -> Optio
 pub struct ForceLayout {
     positions: Vec<(f32, f32)>,
     velocities: Vec<(f32, f32)>,
+    /// Reused per-tick force scratch buffer (PERF.md finding 7
+    /// step 1): resized and zeroed at the top of every `tick`
+    /// instead of allocating a fresh `vec![(0.0, 0.0); n]` per tick.
+    forces: Vec<(f32, f32)>,
     /// Largest total force magnitude applied in the most recent tick;
     /// `INFINITY` before the first tick (seeded != settled).
     max_force: f32,
@@ -202,6 +206,7 @@ impl ForceLayout {
         Self {
             positions: (0..n).map(|i| seed_position(i, n)).collect(),
             velocities: vec![(0.0, 0.0); n],
+            forces: vec![(0.0, 0.0); n],
             // Empty layout is trivially settled (matches Default); a
             // seeded non-empty layout needs a confirming tick.
             max_force: if n == 0 { 0.0 } else { f32::INFINITY },
@@ -228,7 +233,14 @@ impl ForceLayout {
             return;
         }
 
-        let mut forces = vec![(0.0f32, 0.0f32); n];
+        // Reused scratch: resize (grow pads zeros, shrink truncates)
+        // then zero every slot, exactly the fresh buffer this
+        // replaced — stale forces from a previous tick/data never
+        // leak into the next computation.
+        self.forces.resize(n, (0.0, 0.0));
+        for force in &mut self.forces {
+            *force = (0.0, 0.0);
+        }
 
         // Repulsion, every pair (O(n^2)).
         for i in 0..n {
@@ -244,10 +256,10 @@ impl ForceLayout {
                     (dx, dy, d2.sqrt())
                 };
                 let f = REPULSION / (d2 + REPULSION_SOFTENING) / d;
-                forces[i].0 -= dx * f;
-                forces[i].1 -= dy * f;
-                forces[j].0 += dx * f;
-                forces[j].1 += dy * f;
+                self.forces[i].0 -= dx * f;
+                self.forces[i].1 -= dy * f;
+                self.forces[j].0 += dx * f;
+                self.forces[j].1 += dy * f;
             }
         }
 
@@ -261,10 +273,10 @@ impl ForceLayout {
             let (dx, dy) = (xb - xa, yb - ya);
             let d = (dx * dx + dy * dy).sqrt().max(1e-4);
             let f = SPRING_K * (d - REST_LENGTH) / d;
-            forces[a].0 += dx * f;
-            forces[a].1 += dy * f;
-            forces[b].0 -= dx * f;
-            forces[b].1 -= dy * f;
+            self.forces[a].0 += dx * f;
+            self.forces[a].1 += dy * f;
+            self.forces[b].0 -= dx * f;
+            self.forces[b].1 -= dy * f;
         }
 
         // Centering, then integrate (Jacobi: forces all from the snapshot
@@ -272,7 +284,10 @@ impl ForceLayout {
         let mut max_force: f32 = 0.0;
         for i in 0..n {
             let (x, y) = self.positions[i];
-            let (fx, fy) = (forces[i].0 - CENTER_K * x, forces[i].1 - CENTER_K * y);
+            let (fx, fy) = (
+                self.forces[i].0 - CENTER_K * x,
+                self.forces[i].1 - CENTER_K * y,
+            );
             max_force = max_force.max((fx * fx + fy * fy).sqrt());
             let (mut vx, mut vy) = self.velocities[i];
             vx = (vx + fx) * DAMPING;
@@ -307,6 +322,19 @@ impl ForceLayout {
                 .velocities
                 .iter()
                 .all(|&(vx, vy)| vx * vx + vy * vy < SETTLE_EPSILON * SETTLE_EPSILON)
+    }
+
+    /// Forget the settled verdict without moving anything: positions
+    /// and velocities keep their values, but the next `settled()`
+    /// check reports false until a confirming tick recomputes the
+    /// forces. For a caller that reuses a layout across a data change
+    /// with the same node set (e.g. only edges changed): without
+    /// this, a caller ticking only while `!settled()` would never
+    /// resume ticking on the new edges. On an empty layout this
+    /// also reports unsettled until the next tick, which (n == 0)
+    /// re-settles immediately.
+    pub fn invalidate_settled(&mut self) {
+        self.max_force = f32::INFINITY;
     }
 
     /// Teleport node `idx` to `pos` and zero its velocity — the drag
@@ -469,6 +497,59 @@ mod tests {
         assert!(l.settled(), "not settled after {ticks} ticks");
         l.set_position(0, (500.0, 0.0));
         assert!(!l.settled(), "teleport must invalidate settled verdict");
+    }
+
+    #[test]
+    fn invalidate_settled_forces_confirming_tick() {
+        // Reusing a settled layout across an edges-only data change:
+        // positions must stay put, but settled() must go false until
+        // a tick recomputes forces for the new data.
+        let d = data(2, &[(0, 1)]);
+        let mut l = ForceLayout::new(&d);
+        let mut ticks = 0;
+        while !l.settled() && ticks < 2_000 {
+            l.tick(&d);
+            ticks += 1;
+        }
+        assert!(l.settled(), "not settled after {ticks} ticks");
+        let before = l.positions().to_vec();
+        l.invalidate_settled();
+        assert!(!l.settled(), "invalidate must clear the settled verdict");
+        assert_eq!(l.positions(), before.as_slice(), "positions must not move");
+        l.tick(&d);
+        // One confirming tick may or may not re-settle on its own
+        // (forces at the old equilibrium are near zero); looping to
+        // settled must terminate either way.
+        let mut ticks = 0;
+        while !l.settled() && ticks < 2_000 {
+            l.tick(&d);
+            ticks += 1;
+        }
+        assert!(l.settled(), "not re-settled after {ticks} ticks");
+    }
+
+    #[test]
+    fn reused_forces_buffer_is_zeroed_each_tick() {
+        // The scratch buffer is reused across ticks and data sizes:
+        // after ticking a larger graph, aligning positions and
+        // velocities (via set_position) with a fresh small layout
+        // must evolve bit-identically — any stale force left in the
+        // reused slots would show up as drift.
+        let big = data(6, &[(0, 1), (2, 3), (4, 5)]);
+        let small = data(3, &[(0, 1)]);
+        let mut reused = ForceLayout::new(&big);
+        for _ in 0..5 {
+            reused.tick(&big);
+        }
+        let mut fresh = ForceLayout::new(&small);
+        for i in 0..3 {
+            reused.set_position(i, fresh.positions()[i]);
+        }
+        for _ in 0..10 {
+            reused.tick(&small);
+            fresh.tick(&small);
+        }
+        assert_eq!(reused.positions(), fresh.positions());
     }
 
     #[test]

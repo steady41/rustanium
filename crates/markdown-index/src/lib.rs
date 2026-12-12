@@ -460,10 +460,16 @@ fn rewrite_markdown_link(
 /// starts, so heading line numbers stay original-text based.
 fn split_frontmatter(text: &str) -> (Vec<String>, Vec<String>, Option<u32>, &str, usize) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    if lines.first().map(|l| l.trim()) != Some("---") {
+    // Perf (PERF.md finding (b) step 3): gate on the first line only
+    // before collecting every line, so the common no-frontmatter case
+    // allocates no `Vec<&str>`. `lines().next()` is lazy (first line
+    // only) and `trim()` covers the same trailing `\n`/`\r` the
+    // `split_inclusive` first line carried; results below are
+    // unchanged for BOM, unterminated and CRLF inputs.
+    if text.lines().next().map(|l| l.trim()) != Some("---") {
         return (Vec::new(), Vec::new(), None, text, 0);
     }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let Some(close) = lines[1..]
         .iter()
         .position(|l| matches!(l.trim(), "---" | "..."))
@@ -939,6 +945,40 @@ pub struct Index {
     parsed: HashMap<NoteId, ParsedNote>,
     backlinks_cache:
         std::cell::RefCell<Option<std::collections::HashMap<NoteId, Vec<NoteId>>>>,
+    /// Per-generation `resolve` lookup maps (exact path / basename /
+    /// alias), built lazily on first `resolve` after a mutation and
+    /// invalidated together with `backlinks_cache` (PERF.md findings
+    /// 2-3: `resolve` was two allocating O(N) scans per link).
+    resolve_cache: std::cell::RefCell<Option<ResolveMaps>>,
+    /// Per-generation `all_tags` result, same lifetime as above.
+    tags_cache: std::cell::RefCell<Option<Vec<(String, Vec<NoteId>)>>>,
+}
+
+/// Lookup maps for [`Index::resolve`], one generation of the index.
+/// Each map stores `Some(id)` for a unique claimant and `None` for an
+/// ambiguous key (more than one claimant); a missing entry means no
+/// claimant. This mirrors the scan semantics exactly: an ambiguous
+/// exact key short-circuits to `None`, while an ambiguous basename
+/// falls through to the alias step.
+#[derive(Default)]
+struct ResolveMaps {
+    exact: HashMap<String, Option<NoteId>>,
+    base: HashMap<String, Option<NoteId>>,
+    alias: HashMap<String, Option<NoteId>>,
+}
+
+/// Insert `id` for `key`, demoting the entry to ambiguous (`None`)
+/// when a second, distinct id claims the same key. Re-inserting the
+/// same id (e.g. a note listing one alias twice) keeps it unique.
+fn insert_unique(map: &mut HashMap<String, Option<NoteId>>, key: String, id: &NoteId) {
+    // The demote check is its own statement so no `map.get` borrow
+    // is held across the inserts below.
+    let demote = matches!(map.get(&key), Some(Some(prev)) if prev != id);
+    if demote {
+        map.insert(key, None);
+    } else if map.get(&key).is_none() {
+        map.insert(key, Some(id.clone()));
+    }
 }
 
 fn strip_md_suffix(s: &str) -> &str {
@@ -975,13 +1015,26 @@ impl Index {
     pub fn register(&mut self, id: &NoteId) {
         self.ids.insert(id.clone());
         *self.backlinks_cache.get_mut() = None;
+        *self.resolve_cache.get_mut() = None;
+        *self.tags_cache.get_mut() = None;
     }
 
     /// Insert or replace the parsed note for `id` (also registers `id`).
     pub fn upsert(&mut self, id: &NoteId, parsed: &ParsedNote) {
+        self.upsert_owned(id.clone(), parsed.clone());
+    }
+
+    /// [`Index::upsert`] taking the parse by value, so a caller that
+    /// owns a fresh parse (and needs no other copy) moves it into the
+    /// index instead of paying `upsert`'s internal clone (PERF.md
+    /// finding (b) step 4). `upsert` delegates here, so both share
+    /// registration and cache invalidation.
+    pub fn upsert_owned(&mut self, id: NoteId, parsed: ParsedNote) {
         self.ids.insert(id.clone());
-        self.parsed.insert(id.clone(), parsed.clone());
+        self.parsed.insert(id, parsed);
         *self.backlinks_cache.get_mut() = None;
+        *self.resolve_cache.get_mut() = None;
+        *self.tags_cache.get_mut() = None;
     }
 
     /// Drop `id` and its parsed note; all derived queries forget it.
@@ -989,6 +1042,8 @@ impl Index {
         self.ids.remove(id);
         self.parsed.remove(id);
         *self.backlinks_cache.get_mut() = None;
+        *self.resolve_cache.get_mut() = None;
+        *self.tags_cache.get_mut() = None;
     }
 
     pub fn contains(&self, id: &NoteId) -> bool {
@@ -1019,39 +1074,65 @@ impl Index {
         if wanted.is_empty() {
             return self.contains(from).then(|| from.clone());
         }
-        let mut exact = self
-            .ids
-            .iter()
-            .filter(|id| normalize_for_match(id) == wanted);
-        match (exact.next(), exact.next()) {
-            (Some(id), None) => return Some(id.clone()),
-            (Some(_), Some(_)) => return None, // ids differing only by ".md"
-            (None, None) => {}
-            (None, Some(_)) => return None, // unreachable: iterator is sequential
+        // Build the per-generation maps on first use after a mutation
+        // (same lazy pattern as `backlinks`); building reads only
+        // `ids`/`parsed`, never the cache cell it is about to fill.
+        if self.resolve_cache.borrow().is_none() {
+            let built = self.build_resolve_maps();
+            *self.resolve_cache.borrow_mut() = Some(built);
+        }
+        let cache = self.resolve_cache.borrow();
+        let maps = cache.as_ref().expect("resolve maps just built");
+        // Exact path: unique -> hit, ambiguous (ids differing only by
+        // ".md") -> None immediately, without trying later steps.
+        match maps.exact.get(&wanted) {
+            Some(Some(id)) => return Some(id.clone()),
+            Some(None) => return None,
+            None => {}
         }
         let base = basename_of(&wanted);
         if base.is_empty() {
             return None;
         }
-        let mut matches = self
-            .ids
-            .iter()
-            .filter(|id| basename_of(&normalize_for_match(id)) == base);
-        match (matches.next(), matches.next()) {
-            (Some(id), None) => return Some(id.clone()),
+        match maps.base.get(base) {
+            Some(Some(id)) => return Some(id.clone()),
             _ => {} // ambiguous or unknown basename: try aliases
         }
-        self.resolve_by_alias(&wanted)
-    }
-
-    /// Alias fallback for `resolve`: the unique note claiming alias
-    /// `wanted` (already normalised), or `None` if none/multiple claim it.
-    fn resolve_by_alias(&self, wanted: &str) -> Option<NoteId> {
-        let hits = self.notes_by_alias(wanted);
-        match hits.as_slice() {
-            [only] => Some(only.clone()),
+        // Alias fallback. The key is normalised a second time to
+        // mirror the old `resolve_by_alias` -> `notes_by_alias` chain
+        // bit-for-bit (e.g. a "/./Alias" target), then lowercased,
+        // exactly as `notes_by_alias` lowercases both sides.
+        let alias_key = normalize_for_match(&wanted).to_lowercase();
+        match maps.alias.get(&alias_key) {
+            Some(Some(id)) => Some(id.clone()),
             _ => None,
         }
+    }
+
+    /// Build the exact/basename/alias maps for the current generation.
+    /// Each id normalises once here instead of once per `resolve`
+    /// call per link; alias keys are `normalize_for_match(alias)`
+    /// lowercased, matching `notes_by_alias`. Empty alias keys are
+    /// skipped: they can never match a non-empty lookup key, and
+    /// `notes_by_alias` returns empty for an empty query anyway.
+    fn build_resolve_maps(&self) -> ResolveMaps {
+        let mut maps = ResolveMaps::default();
+        for id in &self.ids {
+            let normalized = normalize_for_match(id);
+            insert_unique(&mut maps.exact, normalized.clone(), id);
+            let base_key = basename_of(&normalized).to_string();
+            insert_unique(&mut maps.base, base_key, id);
+            if let Some(parsed) = self.parsed.get(id) {
+                for alias in &parsed.aliases {
+                    let key = normalize_for_match(alias).to_lowercase();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    insert_unique(&mut maps.alias, key, id);
+                }
+            }
+        }
+        maps
     }
 
     /// Frontmatter aliases declared by `id`, as written (empty if the id
@@ -1162,7 +1243,26 @@ impl Index {
     /// `(tag, notes)` pairs sorted by (lowercased) tag; grouping is
     /// case-insensitive, display form from the first note in sorted-id order.
     /// Each note list is sorted and de-duplicated.
+    ///
+    /// The result is cached per index generation (invalidated by
+    /// `register`/`upsert`/`remove`, like the backlinks/resolve
+    /// caches) and cloned on each call, so repeated per-frame calls
+    /// skip the rescan/re-lowercasing of every tag in the vault.
     pub fn all_tags(&self) -> Vec<(String, Vec<NoteId>)> {
+        {
+            let cache = self.tags_cache.borrow();
+            if let Some(tags) = &*cache {
+                return tags.clone();
+            }
+        } // borrow released before building (no cache access below)
+        let built = self.build_all_tags();
+        let result = built.clone();
+        *self.tags_cache.borrow_mut() = Some(built);
+        result
+    }
+
+    /// Uncached `all_tags` computation; see [`Index::all_tags`].
+    fn build_all_tags(&self) -> Vec<(String, Vec<NoteId>)> {
         let mut by_lower: BTreeMap<String, (String, BTreeSet<NoteId>)> = BTreeMap::new();
         for id in &self.ids {
             let Some(parsed) = self.parsed.get(id) else {
@@ -1846,6 +1946,32 @@ mod tests {
         assert_eq!(dash.tags, vec!["alpha", "Beta", "gamma"]);
     }
 
+    #[test]
+    fn split_frontmatter_first_line_gate_preserves_bodies() {
+        // No frontmatter: whole text is the body, offset 0.
+        let (tags, aliases, goal, body, offset) = split_frontmatter("# Hi\nbody\n");
+        assert!(tags.is_empty() && aliases.is_empty() && goal.is_none());
+        assert_eq!((body, offset), ("# Hi\nbody\n", 0));
+        // BOM is stripped before the gate, with or without a block.
+        let (_t, _a, _g, body, offset) = split_frontmatter("\u{feff}# Hi\n");
+        assert_eq!((body, offset), ("# Hi\n", 0));
+        let (tags, _a, _g, body, offset) = split_frontmatter("\u{feff}---\ntags: [x]\n---\nBody\n");
+        assert_eq!(tags, vec!["x".to_string()]);
+        assert_eq!((body, offset), ("Body\n", 3));
+        // CRLF first line still opens a block.
+        let (tags, _a, _g, body, offset) = split_frontmatter("---\r\ntags: [y]\r\n---\r\nBody\r\n");
+        assert_eq!(tags, vec!["y".to_string()]);
+        assert_eq!((body, offset), ("Body\r\n", 3));
+        // Unterminated block and a longer dash line are body text.
+        let (tags, _a, _g, body, offset) = split_frontmatter("---\ntags: [x]\nBody\n");
+        assert!(tags.is_empty());
+        assert_eq!((body, offset), ("---\ntags: [x]\nBody\n", 0));
+        let (_t, _a, _g, body, offset) = split_frontmatter("----\ntags: [x]\n---\nBody\n");
+        assert_eq!((body, offset), ("----\ntags: [x]\n---\nBody\n", 0));
+        let (_t, _a, _g, body, offset) = split_frontmatter("");
+        assert_eq!((body, offset), ("", 0));
+    }
+
     fn three_note_index() -> Index {
         let mut idx = Index::default();
         idx.upsert(
@@ -1917,6 +2043,86 @@ mod tests {
         assert_eq!(idx.resolve(&from, "note"), None);
         assert_eq!(idx.resolve(&from, "note.md"), None);
         assert_eq!(idx.resolve(&from, "ghost"), None);
+    }
+
+    #[test]
+    fn resolve_exact_duplicate_modulo_md_is_ambiguous() {
+        // "a" and "a.md" normalise to the same exact key: the old
+        // scan returned None at the exact step without falling
+        // through to basename or alias, and the maps must match.
+        let mut idx = Index::default();
+        idx.register(&"a".to_string());
+        idx.register(&"a.md".to_string());
+        idx.upsert(
+            &"aliaser.md".to_string(),
+            &parse_note("---\naliases: [a]\n---\nBody\n"),
+        );
+        let from = "aliaser.md".to_string();
+        assert_eq!(idx.resolve(&from, "a"), None);
+        assert_eq!(idx.resolve(&from, "a.md"), None);
+    }
+
+    #[test]
+    fn resolve_maps_invalidate_on_register_and_remove() {
+        // A cached unique basename must turn ambiguous when a second
+        // claimant registers, and unique again when it is removed;
+        // the "/./" alias form exercises the second normalisation.
+        let mut idx = Index::default();
+        idx.upsert(
+            &"projects/app.md".to_string(),
+            &parse_note("---\naliases: [Rusty]\n---\nBody\n"),
+        );
+        idx.register(&"a/note.md".to_string());
+        let from = "projects/app.md".to_string();
+        assert_eq!(idx.resolve(&from, "note"), Some("a/note.md".to_string()));
+        assert_eq!(
+            idx.resolve(&from, "/./rusty"),
+            Some("projects/app.md".to_string())
+        );
+        idx.register(&"b/note.md".to_string());
+        assert_eq!(idx.resolve(&from, "note"), None);
+        idx.remove(&"b/note.md");
+        assert_eq!(idx.resolve(&from, "note"), Some("a/note.md".to_string()));
+    }
+
+    #[test]
+    fn all_tags_cache_invalidated_on_upsert_and_remove() {
+        let mut idx = Index::default();
+        idx.upsert(&"a.md".to_string(), &parse_note("#one"));
+        assert_eq!(
+            idx.all_tags(),
+            vec![("one".to_string(), vec!["a.md".to_string()])]
+        );
+        // Second call serves the cached generation unchanged.
+        assert_eq!(idx.all_tags().len(), 1);
+        idx.upsert(&"b.md".to_string(), &parse_note("#two"));
+        assert_eq!(
+            idx.all_tags(),
+            vec![
+                ("one".to_string(), vec!["a.md".to_string()]),
+                ("two".to_string(), vec!["b.md".to_string()]),
+            ]
+        );
+        idx.remove(&"a.md");
+        assert_eq!(
+            idx.all_tags(),
+            vec![("two".to_string(), vec!["b.md".to_string()])]
+        );
+    }
+
+    #[test]
+    fn upsert_owned_registers_and_replaces() {
+        let mut idx = Index::default();
+        idx.upsert_owned("a.md".to_string(), parse_note("[[b]] #x"));
+        idx.register(&"b.md".to_string());
+        assert!(idx.contains(&"a.md".to_string()));
+        assert_eq!(idx.outgoing(&"a.md".to_string()), vec!["b.md".to_string()]);
+        idx.upsert_owned("a.md".to_string(), parse_note("#y"));
+        assert!(idx.outgoing(&"a.md".to_string()).is_empty());
+        assert_eq!(
+            idx.all_tags(),
+            vec![("y".to_string(), vec!["a.md".to_string()])]
+        );
     }
 
     #[test]

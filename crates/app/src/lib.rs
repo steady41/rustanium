@@ -419,6 +419,13 @@ pub struct App {
     pub last_saved_text: String,
     pub external_changed: bool,
     pub preview_blocks: Vec<PreviewBlock>,
+    /// Cached whole-note word count for the status bar, recomputed
+    /// in `refresh_derived` from the text clone already taken there
+    /// (PERF.md finding (d)): `status_bar` used to clone+scan the
+    /// whole document on every `view()`. Every content-replacing
+    /// path funnels through `refresh_derived`, so the cache cannot
+    /// go stale without headings going stale first.
+    pub word_count: usize,
     pub current_headings: Vec<String>,
     // wave4-cluster6 unlinked-panel zone (own zone; Esc ladder untouched — panel adds no Message/Esc handling):
     /// Notes that plain-mention the open note without linking it
@@ -451,7 +458,8 @@ pub struct App {
     pub current_parsed: Option<ParsedNote>,
     /// Word count of the current buffer, computed in `refresh_derived`
     /// from the text clone already made there (for the Properties goal
-    /// line; the status bar keeps its own existing computation).
+    /// line). Shares the single scan with `word_count` (status bar):
+    /// both fields are assigned from that one count in the same funnel.
     pub current_word_count: usize,
     /// Word-count goal from the current note's frontmatter (`goal:` /
     /// `wordgoal:` via `markdown_index`), set in `refresh_derived`.
@@ -803,6 +811,7 @@ pub fn new() -> App {
         last_saved_text: String::new(),
         external_changed: false,
         preview_blocks: Vec::new(),
+        word_count: 0,
         current_headings: Vec::new(),
         current_unlinked: Vec::new(),
         unlinked_for: None,
@@ -1571,7 +1580,10 @@ fn reindex(app: &mut App) {
                         }
                         app.parsed_cache
                             .insert(info.id.clone(), (info.modified, len, parsed.clone()));
-                        app.index.upsert(&info.id, &parsed);
+                        // Owned move into the index: the cache keeps
+                        // the one clone above, the index takes the
+                        // original instead of cloning it a second time.
+                        app.index.upsert_owned(info.id.clone(), parsed);
                     }
                     Err(_) => {
                         // Register-only, exactly as before this
@@ -2871,12 +2883,43 @@ fn empty_item_exit(app: &App, action: &text_editor::Action) -> Option<(usize, us
 // Editor helpers
 // ---------------------------------------------------------------------------
 
+/// Whole-note word count with exactly `split_whitespace` semantics
+/// (the status bar's historic definition, shared with
+/// `selection_stats`): whitespace-separated tokens.
+fn count_words(text: &str) -> usize {
+    text.split_whitespace().count()
+}
+
+/// Whether `refresh_derived` should pay for a preview render:
+/// `preview_blocks` are only ever displayed in Preview mode
+/// (PERF.md finding (c)), so Editor/Graph mode skips the second
+/// full parse per keystroke. The only transition into Preview is
+/// `TogglePreview` from Editor, which recomputes on entry.
+fn should_render_preview(center: CenterMode) -> bool {
+    center == CenterMode::Preview
+}
+
+/// Whether an editor action can change the buffer text. Non-edit
+/// actions (move/select/click/drag/scroll) never mutate text, so
+/// the `EditorAction` handler can skip its before/after `text()`
+/// clones for them; edit actions keep the clone-compare so a
+/// no-op edit (Backspace at offset 0) still does not set `dirty`.
+fn action_may_change_text(action: &text_editor::Action) -> bool {
+    action.is_edit()
+}
+
 fn refresh_derived(app: &mut App) {
     let text = app.content.text();
-    app.preview_blocks = render_preview(&text);
+    app.word_count = count_words(&text);
+    if should_render_preview(app.center) {
+        app.preview_blocks = render_preview(&text);
+    }
     let parsed = parse_note(&text);
     app.current_headings = parsed.headings.clone();
-    app.current_word_count = text.split_whitespace().count();
+    // Same `split_whitespace` scan as `word_count` above (the
+    // Properties goal line landed after that cache): reuse it
+    // instead of scanning the same text a second time.
+    app.current_word_count = app.word_count;
     app.current_goal = parsed.word_goal;
     // Single recompute site for find matches: refresh_derived runs on
     // open_note, external reload, rename/delete reloads and every
@@ -3839,6 +3882,35 @@ fn rebuild_search(app: &mut App) {
     app.palette.set_query(app.search_query.clone(), count);
 }
 
+/// Whether a previously built graph's node ids are exactly the new
+/// data's node ids, in the same order (PERF.md finding (e) step 1):
+/// the common case after an autosave echo, where only links changed.
+/// Order matters — positions are index-aligned, so a permuted id
+/// list must rebuild (and refit) instead of reusing.
+///
+/// Rebase note (local graph): the comparison is against the newly
+/// built `data`, not against `app.files`. Since the local-graph
+/// scope landed, `build_graph`'s output is not always `files` in
+/// order — Local is the center-first depth-1 subset — so comparing
+/// the old graph against `files` would wrongly "reuse" a Global
+/// layout's positions for a reordered/subset Local node list (and
+/// vice versa). That mismatch would also corrupt the graph PNG/SVG
+/// export, which renders the cloned `(data, layout)` pair. Comparing
+/// old vs new node sequences keeps the reuse for the Global
+/// autosave-echo case and for a Local rebuild with the same
+/// center/neighbours, and falls back to reseed+refit on any
+/// scope/center/set/order change.
+fn graph_ids_match(old: Option<&GraphData>, new: &GraphData) -> bool {
+    old.is_some_and(|old| {
+        old.nodes.len() == new.nodes.len()
+            && old
+                .nodes
+                .iter()
+                .zip(new.nodes.iter())
+                .all(|(a, b)| a.id == b.id)
+    })
+}
+
 fn build_graph(app: &mut App) {
     let mut index_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut nodes: Vec<GraphNode> = Vec::new();
@@ -3875,12 +3947,26 @@ fn build_graph(app: &mut App) {
         }
     };
     let degrees = data.degrees();
-    let layout = ForceLayout::new(&data);
-    let viewport = graph_adapter::fit(layout.positions());
-    app.graph_data = Some(data);
-    app.graph_layout = Some(layout);
-    app.graph_degrees = degrees;
-    app.graph_viewport = viewport;
+    if graph_ids_match(app.graph_data.as_ref(), &data) && app.graph_layout.is_some() {
+        // Same node ids in the same order (e.g. only links changed
+        // since the last build): keep the settled positions and the
+        // user's viewport instead of reseeding to a circle and
+        // refitting. The layout is marked unsettled so the tick
+        // subscription resumes and the new edges re-settle from the
+        // current positions in a few ticks (PERF.md finding (e)).
+        if let Some(layout) = &mut app.graph_layout {
+            layout.invalidate_settled();
+        }
+        app.graph_data = Some(data);
+        app.graph_degrees = degrees;
+    } else {
+        let layout = ForceLayout::new(&data);
+        let viewport = graph_adapter::fit(layout.positions());
+        app.graph_data = Some(data);
+        app.graph_layout = Some(layout);
+        app.graph_degrees = degrees;
+        app.graph_viewport = viewport;
+    }
     app.graph_dirty = false;
     app.graph_drag_idx = None;
     app.graph_pan_last = None;
@@ -4033,6 +4119,14 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 CenterMode::Editor => CenterMode::Preview,
                 CenterMode::Preview | CenterMode::Graph => CenterMode::Editor,
             };
+            // Compute-on-entry: this arm is the only transition into
+            // Preview mode, and `refresh_derived` now renders the
+            // preview only while in Preview (see
+            // `should_render_preview`), so entering must refresh or
+            // the pane would show blocks from the last Preview stay.
+            if should_render_preview(app.center) {
+                refresh_derived(app);
+            }
         }
         Message::ShowEditor => app.center = CenterMode::Editor,
         Message::ShowGraph => {
@@ -4785,7 +4879,17 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 // navigated away via Ctrl+click; performing it would
                 // move the cursor in the newly opened note.
             } else if app.current_id.is_some() {
-                let before = app.content.text();
+                // Perf (PERF.md finding (c)): cursor moves, clicks,
+                // drags and scrolls arrive here too and cannot change
+                // the text, so only edit actions pay for the
+                // before-clone; the after-clone/compare still guards
+                // edit actions so no-op edits stay clean (see
+                // `action_may_change_text`).
+                let before = if action_may_change_text(&action) {
+                    Some(app.content.text())
+                } else {
+                    None
+                };
                 // List continuation intercepts Enter BEFORE perform (the
                 // app applies actions itself, so substitution is clean):
                 // empty item -> exit list (select marker range, Paste(""));
@@ -4813,8 +4917,10 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 } else {
                     app.content.perform(action);
                 }
-                let after = app.content.text();
-                if before != after {
+                let changed = before
+                    .as_ref()
+                    .is_some_and(|before| app.content.text() != *before);
+                if changed {
                     app.dirty = true;
                     app.last_edit = Some(Instant::now());
                     refresh_derived(app);
@@ -7580,13 +7686,17 @@ fn status_bar(app: &App) -> Element<'_, Message> {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| app.vault_path.display().to_string());
+    // Cached in `refresh_derived` (PERF.md finding (d)): no
+    // whole-document clone+scan per view. The `current_id` guard
+    // keeps the historic "0 words with no note open" display even
+    // if the cache were somehow stale.
     let words = if app.current_id.is_some() {
-        app.content.text().split_whitespace().count()
+        app.word_count
     } else {
         0
     };
-    // Ln/Col computed per render from the live cursor (cheap: line() is
-    // O(line), unlike the word count's O(doc) text() above). NOT stored
+    // Ln/Col computed per render from the live cursor (cheap: line()
+    // is O(line)). NOT stored
     // via refresh_derived: pure caret moves don't change text, so that
     // funnel never re-runs for them and a stored label would go stale.
     // Shown in Preview mode too (Content/cursor unchanged by the toggle);
@@ -8879,6 +8989,107 @@ mod tests {
             selection_label("   ").as_deref(),
             Some("Sel 3 chars · 0 words")
         );
+    }
+
+    // -- perf follow-up (wave4): preview gate, word-count cache,
+    // editor-action clone skip, graph layout reuse. Predicates are
+    // factored out of `refresh_derived`/`update`/`build_graph` for
+    // testability (house style); the wiring itself is covered by
+    // code inspection against the call sites named in each helper.
+
+    #[test]
+    fn should_render_preview_only_in_preview_mode() {
+        assert!(!should_render_preview(CenterMode::Editor));
+        assert!(should_render_preview(CenterMode::Preview));
+        assert!(!should_render_preview(CenterMode::Graph));
+    }
+
+    #[test]
+    fn count_words_uses_split_whitespace_semantics() {
+        assert_eq!(count_words(""), 0);
+        assert_eq!(count_words("   \n\t "), 0);
+        assert_eq!(count_words("word"), 1);
+        assert_eq!(count_words("a  b\n c"), 3);
+    }
+
+    #[test]
+    fn action_may_change_text_only_for_edit_actions() {
+        // Non-edit actions never mutate the buffer: the handler
+        // must skip its before/after text() clones for these.
+        assert!(!action_may_change_text(&text_editor::Action::Move(
+            text_editor::Motion::Right
+        )));
+        assert!(!action_may_change_text(&text_editor::Action::Select(
+            text_editor::Motion::WordRight
+        )));
+        assert!(!action_may_change_text(&text_editor::Action::SelectWord));
+        assert!(!action_may_change_text(&text_editor::Action::SelectLine));
+        assert!(!action_may_change_text(&text_editor::Action::SelectAll));
+        assert!(!action_may_change_text(&text_editor::Action::Scroll {
+            lines: 3
+        }));
+        // Every Edit variant can change text (even if a given one
+        // turns out to be a no-op, detected by the clone-compare).
+        assert!(action_may_change_text(&text_editor::Action::Edit(
+            text_editor::Edit::Insert('x')
+        )));
+        assert!(action_may_change_text(&text_editor::Action::Edit(
+            text_editor::Edit::Enter
+        )));
+        assert!(action_may_change_text(&text_editor::Action::Edit(
+            text_editor::Edit::Backspace
+        )));
+        assert!(action_may_change_text(&text_editor::Action::Edit(
+            text_editor::Edit::Delete
+        )));
+        assert!(action_may_change_text(&text_editor::Action::Edit(
+            text_editor::Edit::Indent
+        )));
+        assert!(action_may_change_text(&text_editor::Action::Edit(
+            text_editor::Edit::Unindent
+        )));
+        assert!(action_may_change_text(&text_editor::Action::Edit(
+            text_editor::Edit::Paste(Arc::new("x".to_string()))
+        )));
+    }
+
+    #[test]
+    fn graph_ids_match_requires_same_ids_in_same_order() {
+        let data = GraphData::new(
+            vec![
+                GraphNode::new("a.md", "A"),
+                GraphNode::new("folder/b.md", "B"),
+            ],
+            vec![],
+        );
+        // Same ids/order, different edges: reuse is exactly this case.
+        let same = GraphData::new(
+            vec![
+                GraphNode::new("a.md", "A"),
+                GraphNode::new("folder/b.md", "B"),
+            ],
+            vec![(0, 1)],
+        );
+        let reversed = GraphData::new(
+            vec![
+                GraphNode::new("folder/b.md", "B"),
+                GraphNode::new("a.md", "A"),
+            ],
+            vec![],
+        );
+        let subset = GraphData::new(vec![GraphNode::new("a.md", "A")], vec![]);
+        let empty = GraphData::default();
+        assert!(graph_ids_match(Some(&data), &same));
+        assert!(!graph_ids_match(Some(&data), &reversed));
+        assert!(!graph_ids_match(Some(&data), &subset));
+        assert!(!graph_ids_match(None, &same));
+        assert!(graph_ids_match(Some(&GraphData::default()), &empty));
+        // Local-graph rebase pin: a Global graph (files order:
+        // [a.md, folder/b.md]) must not reuse its layout for a
+        // Local node list with a different sequence (center-first
+        // `reversed`, or the smaller `subset` above), while a
+        // Local->Local rebuild with the identical sequence may.
+        assert!(graph_ids_match(Some(&reversed), &reversed));
     }
 
     #[test]
