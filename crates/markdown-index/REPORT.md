@@ -53,6 +53,7 @@ pub struct ParsedNote {
     pub links: Vec<RawLink>,
     pub tags: Vec<String>,
     pub headings: Vec<String>,
+    pub heading_infos: Vec<HeadingInfo>, // since 61e62d6, parallel to headings
 }
 
 pub fn parse_note(text: &str) -> ParsedNote
@@ -94,7 +95,9 @@ if wanted; fields are private so that is a one-line change internally).
   (trailing `/`/`-` trimmed). Case kept as written, de-duplicated
   case-insensitively within the note keeping the first form.
 - ATX headings `#`–`######` + space/tab; titles in order, ATX closing `#`s
-  stripped, empty headings skipped.
+  stripped, empty headings skipped, plus parallel `HeadingInfo`
+  (`title`, 1-based `line_no`, `level`) entries in `heading_infos`
+  since `61e62d6`, used for outline click-to-jump (`390e5c0`).
 - Frontmatter: only if line 1 is `---` and a closing `---`/`...` exists
   (unterminated ⇒ whole text treated as body). Only the `tags:` key is read:
   inline `[a, b]`, plain comma/space lists, and following dash items

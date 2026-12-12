@@ -193,11 +193,14 @@ Welcome/Getting-Started notes, full index build, 500 ms poll +
 watcher reindex, nested collapsible file tree, highlighted
 `text_editor` (MarkdownHighlighter turbofish) with 600 ms-debounced
 autosave, create/rename/delete (rename rewrites links vault-wide),
-preview mode (Ctrl+E, `preview_view` in a scrollable; preview links
-styled but **not clickable**), quick switcher (rank + recency,
-dropdown in sidebar), graph center mode (E's lib canvas widget,
-16 ms tick only while unsettled), real right panel (backlinks /
-outgoing / tags / outline) and real status bar. Details and contract
+preview mode (Ctrl+E, `preview_view_linked` in a scrollable since
+`2a0eba0`/`3674d20`; preview links clickable — resolved targets
+open via `OpenPreviewLink`, unresolved report in the status line),
+quick switcher (rank + recency, dropdown in sidebar), graph center
+mode (E's lib canvas widget, 16 ms tick only while unsettled; node
+click opens the note since `41b3f85`), real right panel (backlinks /
+outgoing / tags / outline — heading click jumps to its line since
+`390e5c0`) and real status bar. Details and contract
 assumptions: `crates/app/WAVE2B_STAGE_A.md`. No local cargo was run;
 everything below was verified in GitHub Actions only.
 
@@ -258,15 +261,19 @@ Post-green app fixes (gap analysis + static review, own commits):
 Remaining known MVP limits (condensed): 500 ms polling + full
 reindex per watcher batch incl. own-autosave echo; no
 create/rename/delete dialogs (rename target always
-`"<stem> renamed.md"`, fails if taken); graph node click does not
-open the note; graph fit uses an assumed pane size, no refit on
-resize, and the graph rebuilds after reindex; outline click-jump
-is a no-op (headings carry no line numbers); preview links are not
-clickable; search focus is flag-approximated (no `on_focus` in
+`"<stem> renamed.md"`, fails if taken); graph fit uses an assumed
+pane size, no refit on resize, and the graph rebuilds after
+reindex; search focus is flag-approximated (no `on_focus` in
 iced 0.14; Enter uses real `on_submit`); `switcher::search_contents`
 not wired into the dropdown; preview/headings recompute per
 text-changing keystroke; external-edit conflicts keep local text
 until Ctrl+S (no merge UI).
+Update (wave4 docs): graph node click opens the note since
+`41b3f85` (`GraphEvent::OpenNode`), outline click-jump works since
+`390e5c0` (`HeadingInfo.line_no` from `61e62d6`), and preview links
+are clickable since `2a0eba0`/`3674d20`
+(`preview_view_linked`/`OpenPreviewLink`) — none of those three is
+a current limit.
 
 Wave-3 backlog (recorded, not implemented):
 - Perf (~/Documents/notes-wave1/perf-audit/PERF.md): PollVault
@@ -323,6 +330,15 @@ Update: `notes-wave1/perf-cache-patch/perf-cache.patch` ready
 disjoint from the last-saved snapshot sites) — queue after the
 review fixes, before/after content-search at orchestrator
 sequencing; re-review hunks if incremental PollVault lands first.
+Update (wave4 docs): queue items 5–9 above have since landed —
+heading-lines `61e62d6` (`HeadingInfo.line_no`/`level`), daily note
+`36bd03f` (OpenToday, Ctrl+Shift+D, UTC `YYYY-MM-DD.md`) with daily
+template `b458630` (`Templates/Daily.md`,
+`{{date}}`/`{{time}}`/`{{title}}`), graph node-open `41b3f85`
+(`OpenNode`), and preview-links `2a0eba0` + preview-click `3674d20`
+(`preview_view_linked`/`OpenPreviewLink`); outline-jump `390e5c0`
+consumes the heading-lines positions. The queue above is the
+Wave-2B-time record.
 
 ## Wave 3 (integrator G resume session) — PAUSED snapshot 2026-12-10
 

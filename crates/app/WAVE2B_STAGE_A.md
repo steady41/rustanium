@@ -40,18 +40,21 @@ wiring is in `src/lib.rs` plus new `src/graph_adapter.rs`.
    reindex, current cleared if it was open. Buttons disabled
    (`on_press_maybe`) with no note open.
 6. **Preview mode**: Ctrl+E and pane-header Editor/Preview buttons.
-   `scrollable(preview_view(&blocks))` (D confirmed: no scrollable
-   inside, links styled but **not clickable** — navigation via tree/
-   switcher/backlinks). Deviation from the brief's "recomputed in
+   `scrollable(preview_view_linked(&blocks, Message::OpenPreviewLink))`
+   (no scrollable inside; links clickable since `2a0eba0`/`3674d20` —
+   resolved targets open, unresolved report in the status line;
+   the inert `preview_view` variant remains for styled-only
+   callers). Deviation from the brief's "recomputed in
    view": blocks are cached in App state and recomputed on text
-   change (edit/open/reload) because `preview_view(&blocks)` borrows
+   change (edit/open/reload) because `preview_view_linked(&blocks, …)` borrows
    the slice into the returned `Element`, which cannot borrow a
    view-local temporary. Net effect is better (not per-frame).
 7. **Right panel real data**: Backlinks (`index.backlinks`),
   Outgoing (`index.outgoing`) as open-on-click buttons; Tags
    (`index.all_tags` → `tag (count)`, click sets the top search
-   query); Outline from the current note's headings (plain rows).
-   Spec'd empty-state strings included.
+   query); Outline from the current note's headings (`HeadingInfo`
+   rows — click jumps to the heading's line via `JumpToHeading`
+   since `61e62d6`+`390e5c0`). Spec'd empty-state strings included.
 8. **Quick switcher**: top search `on_input` → `switcher::rank` over
    scan candidates (max 8 stored); empty query → `RecentNotes` order
    first, then scan order. Dropdown renders at the top of the left
@@ -70,8 +73,10 @@ wiring is in `src/lib.rs` plus new `src/graph_adapter.rs`.
    absolute position; Zoom keeps the cursor's world point fixed,
    scale clamped [0.05, 8]. Subscription sends Tick every 16 ms
    only while graph mode is visible and the layout is unsettled.
-   Node click does **not** open the note (no such event in E's
-   contract — known MVP limit).
+   Node click opens the note since `41b3f85`: the canvas publishes
+   `GraphEvent::OpenNode(idx)` on a click (press+release within
+   `CLICK_THRESHOLD_PX` on the same node) and the app's
+   `Message::Graph` arm opens that node in Editor mode.
 10. **Status bar real**: vault folder name, note count, word count
     of the open note (`split_whitespace`), dirty/saved/changed-on-disk
     state (accent-colored when dirty/changed), last status message,
@@ -79,8 +84,10 @@ wiring is in `src/lib.rs` plus new `src/graph_adapter.rs`.
 11. **Shortcuts**: Ctrl+B, Ctrl+Shift+B (unchanged), Ctrl+E preview
     toggle, Ctrl+O focus search via
     `iced::widget::operation::focus(SEARCH_ID)` (exists in 0.14;
-    search input carries `.id(SEARCH_ID)`). Ctrl+P intentionally not
-    implemented.
+    search input carries `.id(SEARCH_ID)`); since `36bd03f`,
+    Ctrl+Shift+D (`OpenToday`) opens or creates today's daily note
+    (`YYYY-MM-DD.md`, UTC; `Templates/Daily.md` template since
+    `b458630`). Ctrl+P intentionally not implemented.
 12. **Deps**: `crates/app/Cargo.toml` adds path deps `vault-core`,
     `markdown-index`, `editor-preview`, `graph-view`, `switcher`
     under `crates/`, keeping `iced.workspace = true`.
@@ -104,16 +111,22 @@ below were read directly rather than assumed:
   ParsedNote` (no id arg), `Index::default()`,
   `upsert(&NoteId,&ParsedNote)`, `register`, `outgoing/backlinks ->
   Vec<NoteId>`, `all_tags() -> Vec<(String, Vec<NoteId>)>`,
-  `ParsedNote.headings: Vec<String>` (titles only, no line numbers
-  → outline click is a no-op), `rewrite_links(text,&old,&new) ->
+  `ParsedNote.headings: Vec<String>` plus parallel
+  `heading_infos: Vec<HeadingInfo>` (`title`, 1-based `line_no`,
+  `level` since `61e62d6` → outline click jumps to that line since
+  `390e5c0`), `rewrite_links(text,&old,&new) ->
   String` used exactly as briefed in rename. `Index` is `!Sync`
   (RefCell cache, still `Send`): it lives only in App state,
   touched on the update thread; reindex rebuilds it wholesale.
 - editor-preview (D, confirmed): `preview_view<'a, Message>(
   blocks:&[PreviewBlock]) -> Element<'a, Message>` re-exported at
   crate root, returns a plain Fill-width Column(12) with no
-  scrollable; links accent+underline but not clickable. Consumed
-  as-is inside our own `scrollable`.
+  scrollable; its links are accent+underline and inert. Since
+  `2a0eba0`, `preview_view_linked<'a, Message>(
+  blocks:&[PreviewBlock], on_link: impl Fn(String) -> Message + Clone + 'a)
+  -> Element<'a, Message>` attaches destinations as link payloads
+  (`Rich::on_link_click`). The app consumes the linked variant
+  inside its `scrollable` with `Message::OpenPreviewLink` (`3674d20`).
 - graph-view (E, confirmed; supersedes the brief's `fit_bounds`
   guess): root re-exports `GraphCanvas`, `GraphEvent`, `Viewport`,
   `CanvasState`, `node_radius`. `GraphCanvas{data:&GraphData,
@@ -123,7 +136,10 @@ below were read directly rather than assumed:
   (`Message::Graph`). All event positions are canvas-relative
   screen px; `Zoom.delta` is the canvas-clamped multiplicative
   factor; `Pan` is absolute (delta vs recorded last pos);
-  `Viewport::fit(positions,size)` is the associated fn (no
+  `GraphEvent::OpenNode(idx)` (since `41b3f85`) is published on a
+  node click (press+release within `CLICK_THRESHOLD_PX` on the same
+  node, instead of `DragEnd`); the app opens that node in Editor
+  mode. `Viewport::fit(positions,size)` is the associated fn (no
   `fit_bounds` free fn). Fit size assumption: adapter fits into an
   assumed 700×540 box +40/+30 margin, scale clamped [0.05, 8]
   (mirrors E demo's margin fit; real pane size unknown without a
@@ -156,12 +172,16 @@ below were read directly rather than assumed:
   swallowed when the editor captures them.
 - Preview blocks/headings recomputed per text-changing keystroke
   (O(doc) parse+render per edit, cached between frames).
-- Graph: node click does not open the note; fit uses an assumed
-  pane size and never refits on resize; graph rebuilds from
-  scratch after any vault reindex.
-- Outline rows have no line numbers (index stores titles only), so
-  click-to-jump is a no-op.
-- Preview links are not clickable (D's widget limitation, by design).
+- Graph: node click opens the note since `41b3f85`
+  (`GraphEvent::OpenNode` → app opens it in Editor); fit still uses
+  an assumed pane size and never refits on resize; graph rebuilds
+  from scratch after any vault reindex.
+- Outline rows carry line numbers (`HeadingInfo.line_no` since
+  `61e62d6`) and click-to-jump works since `390e5c0`
+  (`JumpToHeading` moves the editor cursor to that line).
+- Preview links are clickable in the app since `2a0eba0`+`3674d20`
+  (`preview_view_linked`/`OpenPreviewLink`); only the older
+  `preview_view` variant itself stays inert.
 - Word count/status text update per frame from `content.text()`
   (allocates; MVP-acceptable).
 

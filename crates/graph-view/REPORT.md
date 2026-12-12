@@ -198,6 +198,7 @@ pub enum GraphEvent {
     Tick,                                            // never published by the canvas; app-side only
     DragNode { idx: usize, pos: (f32, f32) },        // pos: canvas-relative cursor, on press + each move
     DragEnd,
+    OpenNode(usize),                                 // click: press+release within CLICK_THRESHOLD_PX on same node (since 41b3f85); app opens the note
     PanStart { pos: (f32, f32) },                    // pos: canvas-relative press point
     Pan { pos: (f32, f32) },                         // pos: canvas-relative CURRENT pointer pos (absolute)
     PanEnd,
@@ -239,6 +240,7 @@ where
 - `Pan{pos}` is **absolute**, not a delta (deviation from the demo's internal `Pan(dx,dy)` message): record `PanStart.pos` (and each `Pan.pos`) in app state and apply `offset += pos − last`.
 - `Zoom.delta` is a **multiplicative factor** (~1.13/notch, clamped [0.5, 2.0] by the canvas per event), not raw wheel units. Keep the world point under `cursor` fixed (demo code in `src/main.rs` is the reference implementation) and clamp the app's own scale range.
 - Dragging has **no grab offset**: on press the app sets the node position to the world point under the cursor (demo behaviour preserved); re-pin via `set_position` after every tick while dragging so the sim doesn't fight the pointer.
+- Click vs drag: a press released within `CLICK_THRESHOLD_PX` of the press point and still hitting the same node publishes `OpenNode(idx)` instead of `DragEnd` (since `41b3f85`; `src/widget.rs:188`, published at `src/widget.rs:365`); no drag-state cleanup is needed for a click. The app's `Message::Graph` arm opens `graph_data.nodes[idx]` in Editor mode (`crates/app/src/lib.rs:2880`).
 
 ### Demo preservation notes (`src/main.rs` refactored, same behaviour)
 

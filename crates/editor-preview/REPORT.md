@@ -353,6 +353,14 @@ where
     Message: 'a;
 ```
 
+Update (wave4 docs): since `2a0eba0` the crate also exports
+`preview_view_linked<'a, Message>(blocks: &[PreviewBlock], on_link: impl Fn(String) -> Message + Clone + 'a) -> Element<'a, Message>`
+(`src/preview_widget.rs:57`, re-exported at the crate root in
+`src/lib.rs:27`). It attaches each link destination as the
+rich-text span's link payload and converts clicks with
+`Rich::on_link_click`; `preview_view` above is unchanged (inert
+links). App wiring landed in `3674d20` (`Message::OpenPreviewLink`).
+
 Returns a `Column` (width `Fill`, spacing 12) with one element per block, in
 order, no `scrollable` inside — the caller wraps it. Empty slice → empty
 column. All text fragments are cloned into owned strings, so the element
@@ -430,9 +438,12 @@ Span mapping (`iced::widget::text::Span<'a, (), iced::Font>`):
 | `Code` | `Font::MONOSPACE` | inherited |
 | `Link(_)` | inherited | fixed accent `Color::from_rgb(0.36, 0.54, 0.95)` + `underline(true)` |
 
-`Link` type parameter is pinned to `()` and `.link(..)` is never set: links
-are styled but **not clickable** (the generic `Message` cannot be constructed
-from a click; shell-side navigation needs a callback-taking API variant).
+For `preview_view`, the `Link` type parameter is pinned to `()` and
+`.link(..)` is never set: links are styled but inert (the generic
+`Message` cannot be constructed from a click). Since `2a0eba0`,
+`preview_view_linked` is the callback-taking variant: `Link` is the
+destination `String`, spans carry it as payload, and clicks become
+caller messages via `Rich::on_link_click` (`src/preview_widget.rs:57`).
 
 ## Styling choices per block
 
@@ -464,9 +475,13 @@ from a click; shell-side navigation needs a callback-taking API variant).
   around the padded container instead of a left-only 3px rule. A future
   stage could compose a 3px-wide bar container in a row if that look is
   wanted.
-- **Link clicks**: none (styled only, see above). Wikilink/URL navigation
-  belongs to the shell; `SpanKind::Link(dest)` data is preserved in
-  `render_preview` output for that purpose.
+- **Link clicks**: none for `preview_view` (styled only, see above);
+  `preview_view_linked` publishes the destination string instead.
+  Wikilink/URL navigation belongs to the shell;
+  `SpanKind::Link(dest)` data is preserved in `render_preview`
+  output for that purpose, and the app now wires it via
+  `Message::OpenPreviewLink` (`3674d20` — resolved note targets
+  open, unresolved destinations report in the status line).
 - **Link accent colour is a fixed constant**, not `theme.palette().primary`:
   span colours are static `Color`s fixed at construction and `preview_view`
   receives no `Theme` — theme-resolved colours are used everywhere a style
@@ -484,8 +499,10 @@ from a click; shell-side navigation needs a callback-taking API variant).
 - Nested lists/quotes already flatten in `render_preview` (wave-1 limits);
   this widget renders the flattened blocks as given.
 - The wave-1 integration note "map `SpanKind` to fonts/colours in the shell"
-  is superseded for the preview pane by `preview_view`; the shell now only
-  wraps it in a scrollable and (later) wires link navigation.
+  is superseded for the preview pane by `preview_view` (and, for
+  clickable links, `preview_view_linked` since `2a0eba0`); the shell
+  wraps it in a scrollable and wires link navigation via
+  `Message::OpenPreviewLink` since `3674d20`.
 - Not locally compiled (per stage instructions): first CI build is the
   compile check for the widget code. All iced APIs above were verified
   against docs.rs 0.14.2/0.14.0 pages during implementation, and the two
