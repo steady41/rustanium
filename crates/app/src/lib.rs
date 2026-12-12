@@ -18,7 +18,9 @@ use editor_preview::{
     preview_view_linked, render_preview, to_format, MarkdownHighlighter, MarkdownSettings,
     PreviewBlock,
 };
-use graph_view::{ForceLayout, GraphData, GraphEvent, GraphNode, Viewport};
+use graph_view::{
+    local_graph_depth, node_index_by_id, ForceLayout, GraphData, GraphEvent, GraphNode, Viewport,
+};
 use iced::keyboard::{
     self,
     key::{Code, Named, Physical},
@@ -269,6 +271,33 @@ impl BacklinkSort {
     }
 }
 
+/// Which notes the graph center mode shows: the whole vault (`Global`,
+/// default) or only the current note plus its direct neighbors
+/// (`Local`, depth 1 via `graph_view::local_graph_depth`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphScope {
+    #[default]
+    Global,
+    Local,
+}
+
+fn toggled(scope: GraphScope) -> GraphScope {
+    match scope {
+        GraphScope::Global => GraphScope::Local,
+        GraphScope::Local => GraphScope::Global,
+    }
+}
+
+/// Scope actually used to build the graph: Local needs a current note
+/// to center on, otherwise it falls back to Global.
+fn effective_scope(requested: GraphScope, has_current: bool) -> GraphScope {
+    if requested == GraphScope::Local && !has_current {
+        GraphScope::Global
+    } else {
+        requested
+}
+
+
 /// Application state. Flat by design; later waves add fields here.
 pub struct App {
     pub show_left: bool,
@@ -406,6 +435,7 @@ pub struct App {
     pub recent: RecentNotes,
     // Center pane mode + graph.
     pub center: CenterMode,
+    pub graph_scope: GraphScope,
     pub graph_data: Option<GraphData>,
     pub graph_layout: Option<ForceLayout>,
     pub graph_degrees: Vec<usize>,
@@ -433,6 +463,7 @@ pub enum Message {
     TogglePreview,
     ShowEditor,
     ShowGraph,
+    SetGraphScope(GraphScope),
     FocusSearch,
     SearchChanged(String),
     MoveSearchUp,
@@ -696,6 +727,7 @@ pub fn new() -> App {
         tag_filter: None,
         recent: RecentNotes::new(),
         center: CenterMode::Editor,
+        graph_scope: GraphScope::Global,
         context_menu: None,
         editor_mouse_pos: None,
         window_size: None,
@@ -2920,6 +2952,16 @@ fn open_note(app: &mut App, id: &str) -> bool {
             app.recent.touch(id.to_string());
             refresh_derived(app);
             app.status = format!("opened {id}");
+            // Current-note change recenters a Local graph (same funnel
+            // as reindex's graph_dirty flag, rebuilt eagerly when the
+            // graph is already on screen).
+            if app.graph_scope == GraphScope::Local {
+                app.graph_dirty = true;
+                if app.center == CenterMode::Graph {
+                    build_graph(app);
+                    app.status = format!("opened {id}");
+                }
+            }
             persist_session(app);
             true
         }
@@ -3373,7 +3415,22 @@ fn build_graph(app: &mut App) {
     }
     let mut edges: Vec<(usize, usize)> = edge_set.into_iter().collect();
     edges.sort_unstable();
-    let data = GraphData::new(nodes, edges);
+    let global = GraphData::new(nodes, edges);
+    // Scope: Local shows only the current note + direct neighbors
+    // (depth 1, center first). Falls back to Global when there is no
+    // current note or it is not in the graph data.
+    let data = match effective_scope(app.graph_scope, app.current_id.is_some()) {
+        GraphScope::Global => global,
+        GraphScope::Local => {
+            let center = app
+                .current_id
+                .as_deref()
+                .and_then(|cid| node_index_by_id(&global, cid));
+            center
+                .and_then(|idx| local_graph_depth(&global, idx, 1))
+                .unwrap_or(global)
+        }
+    };
     let degrees = data.degrees();
     let layout = ForceLayout::new(&data);
     let viewport = graph_adapter::fit(layout.positions());
@@ -3494,6 +3551,14 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             };
             if app.center == CenterMode::Graph && (app.graph_data.is_none() || app.graph_dirty) {
                 build_graph(app);
+            }
+        }
+        Message::SetGraphScope(scope) => {
+            app.graph_scope = effective_scope(scope, app.current_id.is_some());
+            if app.center == CenterMode::Graph {
+                build_graph(app);
+            } else {
+                app.graph_dirty = true;
             }
         }
         Message::FocusSearch => {
@@ -3941,6 +4006,13 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         }
                         rebuild_search(app);
                         app.status = format!("renamed {old} -> {new_id}");
+                        // The center id changed: recenter a Local graph
+                        // now if it is on screen (reindex already set
+                        // graph_dirty for the Global rebuild path).
+                        if app.graph_scope == GraphScope::Local && app.center == CenterMode::Graph {
+                            build_graph(app);
+                            app.status = format!("renamed {old} -> {new_id}");
+                        }
                     }
                     Err(e) => {
                         logging::log_line(&format!("rename failed id={old}: {e}"));
@@ -3964,6 +4036,13 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         app.external_changed = false;
                         refresh_derived(app);
                         rebuild_search(app);
+                        // No current note anymore: a Local graph would
+                        // fall back to Global on rebuild — do it now if
+                        // the graph is on screen instead of leaving the
+                        // deleted note's neighborhood stale.
+                        if app.center == CenterMode::Graph {
+                            build_graph(app);
+                        }
                         app.status = format!("deleted {id}");
                     }
                     Err(e) => {
@@ -5283,7 +5362,7 @@ fn center_pane(app: &App) -> Element<'_, Message> {
             .current_id
             .clone()
             .unwrap_or_else(|| "No note open".to_string());
-        let buttons = row![
+        let mut buttons = row![
             icon_ghost_button(
                 "Editor",
                 ICON_CODE_BRACKETS,
@@ -5304,6 +5383,26 @@ fn center_pane(app: &App) -> Element<'_, Message> {
             ),
         ]
         .spacing(SPACE_8);
+        if app.center == CenterMode::Graph {
+            // Scope toggle, visible only in Graph mode. Local is
+            // disabled (on_press_maybe None) with no note to center on.
+            let scope = effective_scope(app.graph_scope, app.current_id.is_some());
+            buttons = buttons
+                .push(icon_ghost_button(
+                    "Global",
+                    ICON_FOLDER,
+                    scope == GraphScope::Global,
+                    Some(Message::SetGraphScope(GraphScope::Global)),
+                ))
+                .push(icon_ghost_button(
+                    "Local",
+                    ICON_FILE_TEXT,
+                    scope == GraphScope::Local,
+                    app.current_id
+                        .is_some()
+                        .then_some(Message::SetGraphScope(GraphScope::Local)),
+                ));
+        }
         let title_bar = pane_grid::TitleBar::new(
             row![ui_text(title).size(14).color(TEXT_PRIMARY).width(Fill), buttons]
                 .spacing(SPACE_16)
@@ -7933,6 +8032,23 @@ mod tests {
                 "{sort:?}"
             );
         }
+    }
+
+    // -- local graph scope (consolidated into single mod tests) --
+
+    #[test]
+    fn local_graph_scope_toggled_flips_both_ways() {
+        assert_eq!(toggled(GraphScope::Global), GraphScope::Local);
+        assert_eq!(toggled(GraphScope::Local), GraphScope::Global);
+        assert_eq!(toggled(toggled(GraphScope::Global)), GraphScope::Global);
+    }
+
+    #[test]
+    fn local_graph_effective_scope_falls_back_to_global_without_current() {
+        assert_eq!(effective_scope(GraphScope::Local, false), GraphScope::Global);
+        assert_eq!(effective_scope(GraphScope::Local, true), GraphScope::Local);
+        assert_eq!(effective_scope(GraphScope::Global, false), GraphScope::Global);
+        assert_eq!(effective_scope(GraphScope::Global, true), GraphScope::Global);
     }
 }
 
