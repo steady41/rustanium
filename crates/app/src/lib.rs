@@ -25,7 +25,7 @@ use iced::keyboard::{
     Key,
 };
 use iced::widget::{button, column, container, mouse_area, pane_grid, row, scrollable, stack, text, text_editor, text_input};
-use iced::{Alignment, Background, Border, Color, Element, Fill, Point, Size, Subscription, Task, Theme};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Point, Shrink, Size, Subscription, Task, Theme};
 use markdown_index::{find_unlinked_mentions, parse_note, HeadingInfo, Index, NoteId, ParsedNote, VaultStats};
 use switcher::{rank, search_contents, Candidate, PaletteState, RecentNotes, ScoredCandidate, SearchHit};
 use vault_core::{Vault, VaultEvent};
@@ -5466,9 +5466,15 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
         }
     }
 
+    // The scrollable fills the panel height; this column keeps its
+    // natural height so sections pack from the top at a fixed rhythm
+    // instead of stretching over dead space below the last section
+    // (UI_AUDIT R1). The tighter rhythm pulls Stats closer to the
+    // fold; longer lists still scroll.
     let mut body_col = iced::widget::Column::new()
-        .spacing(SPACE_24)
-        .padding(SPACE_16)
+        .spacing(SPACE_16)
+        .padding(SPACE_12)
+        .height(Shrink)
         .push(Element::from(back_col));
     // wave4-cluster6 unlinked-panel zone (own zone): hidden when empty.
     if !app.current_unlinked.is_empty() {
