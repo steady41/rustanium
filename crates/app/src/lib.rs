@@ -5623,10 +5623,12 @@ fn calendar_view(app: &App) -> Element<'_, Message> {
     cal = cal.push(
         row![
             ghost_button("<", false, Some(Message::CalPrevMonth)),
-            text(format!("{} {}", month_name(app.cal_month), app.cal_year))
-                .size(13)
-                .color(TEXT_PRIMARY)
-                .width(Fill),
+            container(section_header(format!(
+                "{} {}",
+                month_name(app.cal_month),
+                app.cal_year
+            )))
+            .width(Fill),
             ghost_button(">", false, Some(Message::CalNextMonth)),
         ]
         .spacing(SPACE_8)
@@ -5729,6 +5731,11 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
         0
     };
 
+    // Tree row buttons below use padding [SPACE_8, SPACE_8]: one token
+    // step airier vertically than the inspector note_button pattern
+    // ([SPACE_4, SPACE_8], kept there for long lists). The tree is a
+    // Fill-height scrollable, so taller rows don't squeeze the
+    // calendar/tags sections below it.
     let mut files_col = column![].spacing(SPACE_4).padding([SPACE_8, SPACE_12]);
     if filtering && match_count == 0 {
         files_col = files_col.push(text("No files match").size(13).color(TEXT_MUTED));
@@ -5758,7 +5765,7 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                     )
                     .width(Fill)
                     .style(theme::nav_button_style(selected))
-                    .padding([SPACE_4, SPACE_8])
+                    .padding([SPACE_8, SPACE_8])
                     .on_press(Message::ToggleFolder(path)),
                 );
             }
@@ -5794,7 +5801,7 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                     )
                     .width(Fill)
                     .style(theme::nav_button_style(false))
-                    .padding([SPACE_4, SPACE_8])
+                    .padding([SPACE_8, SPACE_8])
                     .on_press(Message::OpenTreeFile(id)),
                 );
             }
@@ -6667,6 +6674,9 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
         Some(s) => {
             stats_col =
                 stats_col.push(text(stats_headline(s)).size(13).color(TEXT_MUTED));
+            // Spacer before each Stats sub-header: lead-in is column
+            // spacing SPACE_8 + this SPACE_8 = 16, vs 8 between rows.
+            stats_col = stats_col.push(container("").height(SPACE_8));
             stats_col = stats_col.push(section_header("Most linked"));
             if s.most_linked.is_empty() {
                 stats_col =
@@ -6679,6 +6689,7 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
                     ));
                 }
             }
+            stats_col = stats_col.push(container("").height(SPACE_8));
             stats_col = stats_col.push(section_header("Top tags"));
             if s.most_tagged.is_empty() {
                 stats_col =
@@ -6695,6 +6706,7 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
                     );
                 }
             }
+            stats_col = stats_col.push(container("").height(SPACE_8));
             stats_col =
                 stats_col.push(section_header(format!("Orphans: {}", s.orphan_notes.len())));
             let shown = s.orphan_notes.len().min(3);
@@ -6708,12 +6720,13 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
     }
 
     // The scrollable fills the panel height; this column keeps its
-    // natural height so sections pack from the top at a fixed rhythm
-    // instead of stretching over dead space below the last section
-    // (UI_AUDIT R1). The tighter rhythm pulls Stats closer to the
-    // fold; longer lists still scroll.
+    // natural height (Shrink, from the ui-inspector patch) so sections
+    // pack from the top instead of stretching over dead space below
+    // the last section (UI_AUDIT R1). Section rhythm: SPACE_24 between
+    // sections vs SPACE_8 inside a section (the section columns above),
+    // so section headers read as boundaries; longer lists still scroll.
     let mut body_col = iced::widget::Column::new()
-        .spacing(SPACE_16)
+        .spacing(SPACE_24)
         .padding(SPACE_12)
         .height(Shrink)
         .push(Element::from(back_col));
