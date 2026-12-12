@@ -6650,8 +6650,11 @@ fn home_dashboard(app: &App) -> Element<'_, Message> {
         text("Home").size(SPACE_24).color(TEXT_PRIMARY),
         text(vault_name).size(13).color(TEXT_MUTED),
     ]
-    .spacing(SPACE_4);
-    let mut col = column![header].spacing(SPACE_4);
+    .spacing(SPACE_8);
+    // Section rhythm: SPACE_24 between sections, SPACE_8 inside each
+    // section column below (same as the inspector body) — set here once
+    // instead of overriding at the scrollable call site.
+    let mut col = column![header].spacing(SPACE_24);
 
     // Recents (in-memory RecentNotes, most-recent first). Deleted notes
     // drop out because rows are filtered to the current scan (`files`).
@@ -6704,6 +6707,7 @@ fn home_dashboard(app: &App) -> Element<'_, Message> {
     // (this copy intentionally does not define the variant/handler).
     // Text button only; a calendar icon is design-wiring's separate job.
     let actions = column![
+        section_header("Quick actions"),
         row![
             ghost_button("Today", false, Some(Message::OpenToday)),
             ghost_button("New note", false, Some(Message::CreateNote)),
@@ -6717,7 +6721,7 @@ fn home_dashboard(app: &App) -> Element<'_, Message> {
     col = col.push(actions);
 
     container(
-        container(scrollable(col.spacing(SPACE_24)).height(Fill))
+        container(scrollable(col).height(Fill))
             .padding(SPACE_24)
             .width(Fill)
             .max_width(TEXT_COLUMN_MAX_WIDTH)
