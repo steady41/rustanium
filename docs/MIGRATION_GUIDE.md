@@ -71,16 +71,22 @@ backlinks, outgoing links, unresolved links, tags, and an outline
   notes on an empty query, and full-text content hits appended
   after title matches (notes larger than 512 KiB are indexed for
   links/tags but their text is not retained for content search).
-  Frontmatter aliases resolve links, but the search box does not
-  search alias names.
-- **Daily notes:** the Today button, `Ctrl+Shift+D`, and the
-  sidebar calendar open or create today's note as
-  `YYYY-MM-DD.md` at the vault root. If `Templates/Daily.md`
-  exists, it is used with `{{date}}`, `{{time}}`, and `{{title}}`
-  substituted; otherwise the note starts empty. The date is your
-  **local** date, with a UTC fallback only where no local date
-  source exists, and `{{time}}` is the local time; there is no
-  configurable folder or format.
+  Frontmatter aliases resolve links, but they are not used in
+  title/path matching. An alias name can still surface as a
+  content hit when that text appears in the retained note text
+  (for example on the frontmatter `aliases:` line itself).
+- **Daily notes:** the Today button and `Ctrl+Shift+D` open or
+  create today's note, and clicking a sidebar calendar day opens
+  or creates that day's note. A note is created as
+  `YYYY-MM-DD.md` at the vault root only when no note with that
+  date basename exists anywhere in the vault; an existing
+  same-date note in a subfolder is opened instead of creating a
+  root duplicate. If `Templates/Daily.md` exists, it is used with
+  `{{date}}`, `{{time}}`, and `{{title}}` substituted; otherwise
+  the note starts empty. The date is your **local** date, with a
+  UTC fallback only where no local date source exists, and
+  `{{time}}` is the local time; the folder and format for created
+  daily notes are not configurable.
 
 ## What works differently or is not there
 
@@ -97,7 +103,7 @@ backlinks, outgoing links, unresolved links, tags, and an outline
 | Outgoing links | Resolved links of the open note. Unresolved targets appear in the vault-wide Unresolved section instead |
 | Outline | Works — click a heading row to jump to its line. ATX headings only (see parser limits) |
 | Graph view | Global graph; node click opens the note. No local graph, filters, or colour groups in the app |
-| Quick switcher / search (`Ctrl+O`) | Works as above. No alias matching in the search box |
+| Quick switcher / search (`Ctrl+O`) | Works as above. Aliases are not used in title ranking; alias text can still appear in content hits |
 | Command palette (`Ctrl+P`) | Missing in the current build |
 | File explorer | Tree with collapse and auto-reveal of the open note; create-note, rename, and delete buttons. No create-folder UI, no move, sort, or dialogs. Rename always produces `<stem> renamed.md` (see below) |
 | Folders | Works — nested folders from the filesystem; create folders on disk and notes inside them are picked up |
@@ -106,7 +112,7 @@ backlinks, outgoing links, unresolved links, tags, and an outline
 | Callouts `> [!note]` | Degraded — rendered as an ordinary blockquote showing the `[!note]` text |
 | Comments `%%…%%`, highlights `==text==` | Degraded — not treated specially; visible as literal text in reading view instead of being hidden/highlighted |
 | Footnotes | Missing in reading view |
-| Frontmatter / Properties | Preserved verbatim on save. The indexer reads only simple `tags:`, `aliases:`, and word-goal (`goal:`/`wordgoal:`) keys; other fields are not indexed and there is no properties editor |
+| Frontmatter / Properties | Preserved verbatim on save. The indexer reads only simple `tags:`, `aliases:` (singular `alias:` also accepted), and word-goal (`goal:`/`wordgoal:`) keys; other fields are not indexed. A read-only Properties panel shows the open note's tags/aliases/word-goal; there is no properties editor |
 | Daily notes | Works (MVP) — see above; local date (UTC fallback), fixed `Templates/Daily.md` template |
 | Templates (general) | Partial — only the fixed daily-note template above; no template picker or insertion |
 | Bookmarks, workspaces, custom hotkeys | Missing |
@@ -149,19 +155,32 @@ folder, `.obsidian/` travels along as ordinary files.
   (it does not ask for a name; renaming again appends another
   ` renamed`, and it fails if the target already exists),
   rewrites wikilinks and markdown links to it across
-  the vault, and reindexes. Frontmatter alias links are not
-  rewritten. Renaming a file *outside* the app (file manager,
+  the vault, and reindexes. The rewrite matches vault-path and
+  bare-stem written forms only, as plain text: links written
+  with a leading `./` or `/` prefix resolve through the stripped
+  matching but are not rewritten, and the same applies to
+  `../`-prefixed forms, which resolve only through the
+  unique-basename/alias
+  fallback. A bare-stem link is also rewritten even when it was
+  meant for a different note with the same stem in another
+  folder. Frontmatter alias links are not rewritten. Renaming a
+  file *outside* the app (file manager,
   Git) triggers no link rewriting: the app picks up the new
   file, and the old `[[Old Name]]` links now dangle — they show
   up in the Unresolved section until you fix them. After an
   external rename, grep the vault for the old name.
 - **Deletions go to the vault's `.trash/` folder.** The Delete
-  button moves the file to `.trash/<same relative path>`. It is
-  hidden from the tree (dot-directory) and there is no in-app
-  restore screen in the current build; to recover a note, move
-  the file back out of `.trash/` on disk. Erasing permanently
-  means deleting the file inside `.trash/` yourself. This is
-  another reason to keep real backups.
+  button moves the file to `.trash/<same relative path>` (with a
+  ` (2)`, ` (3)`, … suffix inserted before `.md` if that trash
+  path is already taken). It is hidden from the tree
+  (dot-directory). When the trash is not empty, the inspector's
+  Trash section lists each trashed note with **Restore** and
+  **Erase** buttons: Restore moves the note back to its original
+  path and opens it (it fails, without overwriting, if a note now
+  exists at that path), and Erase permanently deletes the trashed
+  file immediately, with no confirmation. Moving files in or out
+  of `.trash/` on disk also works. This is another reason to keep
+  real backups.
 
 ## Going back to Obsidian (or alternating)
 
