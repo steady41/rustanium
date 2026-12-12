@@ -4449,7 +4449,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 /// Close button dismiss it.
 fn shortcuts_overlay() -> Element<'static, Message> {
     let mut rows =
-        column![text("Keyboard shortcuts").size(16).color(TEXT_PRIMARY)].spacing(SPACE_8);
+        column![text("Keyboard shortcuts").size(16).color(TEXT_PRIMARY)].spacing(SPACE_12);
     for (key, action) in SHORTCUTS {
         rows = rows.push(
             row![
@@ -4464,12 +4464,12 @@ fn shortcuts_overlay() -> Element<'static, Message> {
         .push(
             button(text("Close").size(13))
                 .style(theme::nav_button_style(false))
-                .padding([SPACE_4, SPACE_8])
+                .padding([SPACE_8, SPACE_12])
                 .on_press(Message::ToggleShortcuts),
         );
     let card = container(rows)
         .width(480)
-        .padding(SPACE_16)
+        .padding(SPACE_24)
         .style(|_| theme::panel(theme::SURFACE_FLOATING));
     container(card)
         .width(Fill)
@@ -4588,27 +4588,35 @@ fn context_menu_card(app: &App) -> Element<'_, Message> {
         .width(164.0),
     )
     .padding(SPACE_8)
-    .style(|_| theme::panel(SURFACE_SIDEBAR))
+    .style(|_| theme::panel(theme::SURFACE_FLOATING))
     .into()
 }
 
 fn top_bar(app: &App) -> Element<'_, Message> {
-    row![
-        ghost_button("Files", app.show_left, Some(Message::ToggleLeft)),
-        text("Rustanium").size(14).color(TEXT_PRIMARY),
-        text_input("Search notes…", &app.search_query)
-            .id(SEARCH_ID)
-            .on_input(Message::SearchChanged)
-            .on_submit(Message::OpenSearchSelected)
-            .style(theme::search_style)
-            .padding([SPACE_4, SPACE_12])
-            .width(Fill),
-        ghost_button("Inspector", app.show_right, Some(Message::ToggleRight)),
-    ]
-    .align_y(Alignment::Center)
-    .spacing(SPACE_12)
-    .height(44)
-    .padding([0.0, SPACE_12])
+    let brand = text("Rustanium").size(14).color(TEXT_PRIMARY).font(iced::Font {
+        weight: iced::font::Weight::Bold,
+        ..iced::Font::DEFAULT
+    });
+    container(
+        row![
+            ghost_button("Files", app.show_left, Some(Message::ToggleLeft)),
+            brand,
+            text_input("Search notes…", &app.search_query)
+                .id(SEARCH_ID)
+                .on_input(Message::SearchChanged)
+                .on_submit(Message::OpenSearchSelected)
+                .style(theme::search_style)
+                .padding([SPACE_8, SPACE_12])
+                .width(Fill),
+            ghost_button("Inspector", app.show_right, Some(Message::ToggleRight)),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(SPACE_16)
+        .height(44)
+        .padding([0.0, SPACE_16]),
+    )
+    .width(Fill)
+    .style(|_| theme::panel(SURFACE_SIDEBAR))
     .into()
 }
 
@@ -4665,7 +4673,7 @@ fn tree_rows(app: &App) -> Vec<TreeRow> {
 fn calendar_view(app: &App) -> Element<'_, Message> {
     let grid = month_grid(app.cal_year, app.cal_month);
     let today = daily_date_of(&today_id());
-    let mut cal = column![].spacing(SPACE_4).padding([0.0, SPACE_12]);
+    let mut cal = column![].spacing(SPACE_4).padding([SPACE_8, SPACE_12]);
     cal = cal.push(
         row![
             ghost_button("<", false, Some(Message::CalPrevMonth)),
@@ -4732,7 +4740,7 @@ fn tags_sidebar_view(app: &App) -> Element<'_, Message> {
     let total = app.all_tags_list.len();
     let mut col = column![section_header("Tags")]
         .spacing(SPACE_4)
-        .padding([0.0, SPACE_12]);
+        .padding([SPACE_8, SPACE_12]);
     for (tag, count) in visible {
         col = col.push(
             ghost_button(
@@ -4797,7 +4805,7 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
     let show_dropdown =
         (app.search_focused || !app.search_query.is_empty()) && !app.search_results.is_empty();
     if show_dropdown {
-        let mut dropdown = column![text("Results").size(12).color(TEXT_MUTED)]
+        let mut dropdown = column![section_header("Results")]
             .spacing(SPACE_4)
             .padding([0.0, SPACE_12]);
         let mut divider_shown = false;
@@ -4822,7 +4830,7 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                 DropdownItem::Hit(hit) => {
                     if !divider_shown {
                         dropdown = dropdown
-                            .push(text("In text").size(12).color(TEXT_MUTED));
+                            .push(section_header("In text"));
                         divider_shown = true;
                     }
                     let meta = format!("{} · line {}", file_label(&hit.id), hit.line_no);
@@ -4833,7 +4841,7 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                         button(
                             column![
                                 text(hit.snippet.clone()).size(13).width(Fill),
-                                text(meta).size(11).color(TEXT_MUTED),
+                                text(meta).size(12).color(TEXT_MUTED),
                             ]
                             .spacing(SPACE_4),
                         )
@@ -4852,13 +4860,15 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
     parts = parts
         .push(
             row![
-                text("Files").size(13).color(TEXT_MUTED),
+                section_header("Files"),
+                text("").width(Fill),
                 ghost_button("+", false, Some(Message::CreateNote)),
                 // Text-only for now; calendar.svg icon is a design-pass follow-up.
                 ghost_button("Today", false, Some(Message::OpenToday)),
             ]
+            .align_y(Alignment::Center)
             .spacing(SPACE_8)
-            .padding([0.0, SPACE_12]),
+            .padding([SPACE_8, SPACE_12]),
         )
         .push(scrollable(files_col).height(Fill))
         // Calendar mini-view below the file tree, above Rename/Delete.
@@ -4884,7 +4894,7 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                 ),
             ]
             .spacing(SPACE_8)
-            .padding([0.0, SPACE_12]),
+            .padding([SPACE_8, SPACE_12]),
         );
 
     container(parts)
@@ -4922,15 +4932,16 @@ fn home_dashboard(app: &App) -> Element<'_, Message> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "vault".to_string());
 
-    let mut col = column![
-        text("Home").size(22).color(TEXT_PRIMARY),
+    let header = column![
+        text("Home").size(SPACE_24).color(TEXT_PRIMARY),
         text(vault_name).size(13).color(TEXT_MUTED),
     ]
     .spacing(SPACE_4);
+    let mut col = column![header].spacing(SPACE_4);
 
     // Recents (in-memory RecentNotes, most-recent first). Deleted notes
     // drop out because rows are filtered to the current scan (`files`).
-    let mut recents_col = column![text("Recent").size(12).color(TEXT_MUTED)].spacing(SPACE_8);
+    let mut recents_col = column![section_header("Recent")].spacing(SPACE_8);
     let recents: Vec<String> = recent_labels(&app.recent.list(), 5)
         .into_iter()
         .filter(|id| app.files.contains(id))
@@ -4951,7 +4962,7 @@ fn home_dashboard(app: &App) -> Element<'_, Message> {
     // Most linked + orphans from the reindex-cached stats (hidden when
     // no stats are available yet).
     if let Some(s) = &app.vault_stats {
-        let mut linked_col = column![text("Most linked").size(12).color(TEXT_MUTED)].spacing(SPACE_8);
+        let mut linked_col = column![section_header("Most linked")].spacing(SPACE_8);
         if s.most_linked.is_empty() {
             linked_col = linked_col.push(text("No links yet").size(13).color(TEXT_MUTED));
         } else {
@@ -4962,7 +4973,7 @@ fn home_dashboard(app: &App) -> Element<'_, Message> {
         col = col.push(linked_col);
 
         let mut orphans_col =
-            column![text(format!("Orphans: {}", s.orphan_notes.len())).size(13).color(TEXT_PRIMARY)]
+            column![section_header(format!("Orphans: {}", s.orphan_notes.len()))]
                 .spacing(SPACE_8);
         let shown = s.orphan_notes.len().min(3);
         for id in s.orphan_notes.iter().take(3) {
@@ -4978,14 +4989,16 @@ fn home_dashboard(app: &App) -> Element<'_, Message> {
     // daily-note patch — that patch must be applied BEFORE this one
     // (this copy intentionally does not define the variant/handler).
     // Text button only; a calendar icon is design-wiring's separate job.
-    col = col.push(
+    let actions = column![
         row![
             ghost_button("Today", false, Some(Message::OpenToday)),
             ghost_button("New note", false, Some(Message::CreateNote)),
         ]
-        .spacing(SPACE_4),
-    );
-    col = col.push(text("Press Ctrl+O to search").size(13).color(TEXT_MUTED));
+        .spacing(SPACE_8),
+        text("Press Ctrl+O to search").size(13).color(TEXT_MUTED),
+    ]
+    .spacing(SPACE_8);
+    col = col.push(actions);
 
     container(scrollable(col.spacing(SPACE_24)).height(Fill))
         .padding(SPACE_24)
@@ -5010,11 +5023,14 @@ fn center_pane(app: &App) -> Element<'_, Message> {
             ),
             ghost_button("Graph", app.center == CenterMode::Graph, Some(Message::ShowGraph)),
         ]
-        .spacing(SPACE_4);
+        .spacing(SPACE_8);
         let title_bar = pane_grid::TitleBar::new(
-            row![text(title).size(13).color(TEXT_MUTED), buttons]
-                .spacing(SPACE_12)
-                .align_y(Alignment::Center),
+            row![
+                text(title).size(14).color(TEXT_PRIMARY).width(Fill),
+                buttons
+            ]
+            .spacing(SPACE_16)
+            .align_y(Alignment::Center),
         );
 
         // No note open (deleted current note, or an empty vault):
@@ -5092,7 +5108,7 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                 .on_move(|pos| Message::EditorMouseMoved(pos))
                 .on_right_press(Message::EditorContextMenuRequest);
                 let base: Element<'_, Message> = container(editor)
-                    .padding(SPACE_12)
+                    .padding(SPACE_24)
                     .width(Fill)
                     .height(Fill)
                     .style(|_| theme::panel(SURFACE_CANVAS))
@@ -5149,21 +5165,25 @@ fn center_pane(app: &App) -> Element<'_, Message> {
 /// pattern: text input (Enter submits), Jump/Close buttons. Invalid input
 /// is reported via the shared status field and the bar stays open.
 fn goto_bar(app: &App) -> Element<'_, Message> {
-    row![
-        text("Go to line").size(13).color(TEXT_MUTED),
-        text_input("Go to line…", &app.goto_query)
-            .id(GOTO_ID)
-            .on_input(Message::GotoChanged)
-            .on_submit(Message::GotoSubmit)
-            .style(theme::search_style)
-            .padding([SPACE_4, SPACE_12])
-            .width(Fill),
-        ghost_button("Jump", false, Some(Message::GotoSubmit)),
-        ghost_button("Close", false, Some(Message::ToggleGoto)),
-    ]
-    .align_y(Alignment::Center)
-    .spacing(SPACE_8)
-    .padding([SPACE_4, SPACE_8])
+    container(
+        row![
+            text("Go to line").size(13).color(TEXT_MUTED),
+            text_input("Go to line…", &app.goto_query)
+                .id(GOTO_ID)
+                .on_input(Message::GotoChanged)
+                .on_submit(Message::GotoSubmit)
+                .style(theme::search_style)
+                .padding([SPACE_4, SPACE_12])
+                .width(Fill),
+            ghost_button("Jump", false, Some(Message::GotoSubmit)),
+            ghost_button("Close", false, Some(Message::ToggleGoto)),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(SPACE_12)
+        .padding([SPACE_8, SPACE_12]),
+    )
+    .width(Fill)
+    .style(|_| theme::panel(SURFACE_SIDEBAR))
     .into()
 }
 
@@ -5237,6 +5257,10 @@ fn section_header(title: impl Into<String>) -> Element<'static, Message> {
     text(title.into().to_uppercase())
         .size(12)
         .color(TEXT_MUTED)
+        .font(iced::Font {
+            weight: iced::font::Weight::Bold,
+            ..iced::Font::DEFAULT
+        })
         .into()
 }
 
@@ -5329,7 +5353,7 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
                 note_button(source, false),
                 text(format!("[[{target}]]")).size(12).color(TEXT_MUTED),
             ]
-            .spacing(2),
+            .spacing(SPACE_4),
         );
     }
     if app.unresolved_total > UNRESOLVED_DISPLAY_CAP {
@@ -5400,8 +5424,7 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
         Some(s) => {
             stats_col =
                 stats_col.push(text(stats_headline(s)).size(13).color(TEXT_MUTED));
-            stats_col =
-                stats_col.push(text("Most linked").size(12).color(TEXT_MUTED));
+            stats_col = stats_col.push(section_header("Most linked"));
             if s.most_linked.is_empty() {
                 stats_col =
                     stats_col.push(text("No links yet").size(13).color(TEXT_MUTED));
@@ -5413,7 +5436,7 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
                     ));
                 }
             }
-            stats_col = stats_col.push(text("Top tags").size(12).color(TEXT_MUTED));
+            stats_col = stats_col.push(section_header("Top tags"));
             if s.most_tagged.is_empty() {
                 stats_col =
                     stats_col.push(text("No tags yet").size(13).color(TEXT_MUTED));
@@ -5429,11 +5452,8 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
                     );
                 }
             }
-            stats_col = stats_col.push(
-                text(format!("Orphans: {}", s.orphan_notes.len()))
-                    .size(13)
-                    .color(TEXT_PRIMARY),
-            );
+            stats_col =
+                stats_col.push(section_header(format!("Orphans: {}", s.orphan_notes.len())));
             let shown = s.orphan_notes.len().min(3);
             for id in s.orphan_notes.iter().take(3) {
                 stats_col = stats_col.push(stats_note_button(id, stats_stem(id)));
@@ -5589,11 +5609,14 @@ fn status_bar(app: &App) -> Element<'_, Message> {
                 .padding([SPACE_4, SPACE_8])
                 .on_press(Message::ToggleShortcuts),
         );
-    bar
-    .spacing(SPACE_24)
-    .padding([SPACE_4, SPACE_12])
-    .height(28)
-    .align_y(Alignment::Center)
+    container(
+        bar.spacing(SPACE_16)
+            .padding([SPACE_4, SPACE_16])
+            .height(28)
+            .align_y(Alignment::Center),
+    )
+    .width(Fill)
+    .style(|_| theme::panel(SURFACE_SIDEBAR))
     .into()
 }
 
