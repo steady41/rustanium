@@ -28,10 +28,17 @@ packages needed to build are listed in `.github/workflows/ci.yml`.
 ## Choosing a vault
 
 The vault folder comes from the first command line argument, or from the
-`RUSTANIUM_VAULT` environment variable, or defaults to
-`~/Documents/RustaniumVault`. On first launch the app creates the folder if
-needed and adds `Welcome.md` and `Getting Started.md` when they are missing.
-Existing files are not overwritten.
+`RUSTANIUM_VAULT` environment variable, or from the vault recorded in the
+app session if it still exists, or defaults to `~/Documents/RustaniumVault`.
+When the app creates a brand-new vault directory, it adds `Welcome.md` and
+`Getting Started.md`; existing folders and files are not overwritten.
+
+## Guides
+
+- [User guide](docs/USER_GUIDE.md)
+- [Opening an existing folder, including an Obsidian vault](docs/MIGRATION_GUIDE.md)
+- [Syncing a vault between machines](docs/SYNC_GUIDE.md) — there is no
+  built-in sync; the vault folder is synced with external tools
 
 ## Status
 
