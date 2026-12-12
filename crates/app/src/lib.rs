@@ -2147,6 +2147,77 @@ fn cursor_line(app: &App) -> Option<(usize, usize, String)> {
     Some((cursor.position.line, cursor.position.column, line))
 }
 
+/// Minimum word length (chars) for word-at-cursor highlighting: shorter
+/// words (`a`, `I`) would tint half the prose and carry no signal.
+const MIN_WORD_LEN: usize = 2;
+
+/// The word under byte column `byte_col` of `line`, if any. Word chars
+/// are `char::is_alphanumeric() || '_'` (Unicode-aware). The byte column
+/// is clamped to the line length and walked down to a char boundary
+/// first (same convention as the status-bar Ln/Col helper). The caret
+/// counts as on a word when it is inside one **or immediately after its
+/// last char** (typing/clicking at a word's end still highlights it);
+/// on whitespace/punctuation elsewhere (or an empty line) → None.
+fn word_at(line: &str, byte_col: usize) -> Option<String> {
+    fn is_word_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+    fn char_at(line: &str, byte: usize) -> Option<char> {
+        line[byte..].chars().next()
+    }
+    let mut col = byte_col.min(line.len());
+    while col > 0 && !line.is_char_boundary(col) {
+        col -= 1;
+    }
+    // Anchor: char at the caret if it's a word char, else the char
+    // before the caret (caret immediately after a word).
+    let anchor = if char_at(line, col).is_some_and(is_word_char) {
+        col
+    } else if col > 0 {
+        let prev = line[..col].char_indices().next_back()?.0;
+        if char_at(line, prev).is_some_and(is_word_char) {
+            prev
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    let mut start = anchor;
+    while start > 0 {
+        let prev = line[..start].char_indices().next_back()?.0;
+        if char_at(line, prev).is_some_and(is_word_char) {
+            start = prev;
+        } else {
+            break;
+        }
+    }
+    let mut end = anchor;
+    while end < line.len() {
+        let c = char_at(line, end)?;
+        if is_word_char(c) {
+            end += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some(line[start..end].to_string())
+}
+
+/// Word-at-cursor for the highlighter settings, derived per view render:
+/// `content.cursor()` + `content.line()` — O(line length), same cost
+/// class as the status-bar Ln/Col. None below [`MIN_WORD_LEN`] chars.
+fn cursor_highlight_word(app: &App) -> Option<String> {
+    let pos = app.content.cursor().position;
+    let line = app.content.line(pos.line)?.text.into_owned();
+    let word = word_at(&line, pos.column)?;
+    if word.chars().count() >= MIN_WORD_LEN {
+        Some(word)
+    } else {
+        None
+    }
+}
+
 /// Substitute action for Enter-at-end-of-list-item: a single Paste of
 /// `"\n" + prefix` (one undo step), or None to fall through to the plain
 /// action. Gated on Editor mode and no selection, mirroring the editor
@@ -4636,7 +4707,12 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                                     None
                                 },
                                 unresolved: std::collections::HashSet::new(),
-                                highlight_word: None,
+                                // Word-at-cursor occurrence highlight (Editor
+                                // mode only — this settings site exists only in
+                                // the Editor branch; Preview is unaffected).
+                                // Active alongside find: the editor-preview
+                                // overlay composes word hits under search hits.
+                                highlight_word: cursor_highlight_word(app),
                             },
                             to_format,
                         )
@@ -6726,6 +6802,48 @@ mod tests {
             find_in_text("a foo\r\nfoo bar", "foo"),
             vec![pos(0, 2), pos(1, 0)]
         );
+    }
+
+    // -- word-at-cursor highlight (consolidated into single mod tests) --
+    #[test]
+    fn word_at_mid_word_and_edges() {
+        assert_eq!(word_at("hello world", 3).as_deref(), Some("hello"));
+        assert_eq!(word_at("hello world", 0).as_deref(), Some("hello"));
+        assert_eq!(word_at("say hello", 9).as_deref(), Some("hello")); // at end
+        assert_eq!(word_at("say hello", 99).as_deref(), Some("hello")); // clamped
+        assert_eq!(word_at("hello world", 6).as_deref(), Some("world"));
+    }
+
+    #[test]
+    fn word_at_caret_after_word_counts_but_space_punct_do_not() {
+        // Caret immediately after a word (byte col on the following
+        // space/punctuation boundary right after the last word char).
+        assert_eq!(word_at("hello world", 5).as_deref(), Some("hello"));
+        assert_eq!(word_at("hello, world", 5).as_deref(), Some("hello"));
+        // Caret on a space whose previous char is not a word char.
+        assert_eq!(word_at("hello  world", 6), None);
+        assert_eq!(word_at("hello, world", 6), None);
+        assert_eq!(word_at("- item", 1), None); // on the space after '-'
+        assert_eq!(word_at("", 0), None);
+    }
+
+    #[test]
+    fn word_at_underscore_digits_and_unicode() {
+        assert_eq!(word_at("snake_case", 3).as_deref(), Some("snake_case"));
+        assert_eq!(word_at("abc123 rest", 4).as_deref(), Some("abc123"));
+        // é is alphanumeric (2 bytes, cols 2..4 in "café"): caret at its
+        // start anchors inside the word.
+        assert_eq!(word_at("café-au-lait", 2).as_deref(), Some("café"));
+        // Emoji is not a word char: neighbours resolve independently.
+        assert_eq!(word_at("x😀y", 5).as_deref(), Some("y"));
+        assert_eq!(word_at("x😀y", 0).as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn word_at_mid_char_byte_col_clamps_down() {
+        // "héllo": é = bytes 1..3. Caret at byte 2 (mid-é) clamps to 1,
+        // whose char is the word char é -> the whole word.
+        assert_eq!(word_at("héllo", 2).as_deref(), Some("héllo"));
     }
 }
 
