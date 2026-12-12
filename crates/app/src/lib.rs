@@ -502,6 +502,16 @@ pub struct App {
     pub window_size: Option<Size>,
 }
 
+/// Raw RGBA pixels fetched from the OS clipboard (see
+/// `fetch_clipboard_image`). Carried through `Task::perform` from
+/// `PasteImageRequest` to `ClipboardImage`.
+#[derive(Debug, Clone)]
+pub struct ClipboardImageData {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     ToggleLeft,
@@ -579,6 +589,8 @@ pub enum Message {
     ContextMenuPaste,
     ContextMenuSelectAll,
     ClipboardText(Option<String>),
+    PasteImageRequest,
+    ClipboardImage(Option<ClipboardImageData>),
     WindowResized(Size),
     /// Open the link under the editor cursor (Ctrl+. chord / button).
     OpenLinkAtCursor,
@@ -1831,6 +1843,65 @@ fn renamed_id(old: &str) -> String {
         }
         _ => renamed,
     }
+}
+
+/// `YYYYMMDD-HHMMSS` (UTC) for a Unix timestamp, for timestamped asset
+/// ids. Pure; the civil date comes from the existing `ymd_from_days`
+/// (ported adaptation: at the original patch's base that helper did
+/// not exist, so the patch duplicated the civil-from-days algorithm).
+fn timestamp_id(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let (year, month, day) = ymd_from_days(days);
+    let (hour, minute, second) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+/// Wikilink embed inserted into the note text for a saved asset.
+fn embed_wikilink(note_id: &str) -> String {
+    format!("![[{note_id}]]")
+}
+
+/// Encode raw RGBA pixels as PNG bytes. Returns `None` (without calling
+/// the encoder, which panics on length mismatch) unless `rgba` holds
+/// exactly `width * height * 4` bytes.
+fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    use image::ImageEncoder as _;
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if rgba.len() != expected {
+        return None;
+    }
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(out)
+}
+
+/// Blocking clipboard image fetch (arboard). Called inside
+/// `Task::perform`'s future; clipboard reads are local and fast, but
+/// this does synchronous IPC, so it never runs directly in `update`'s
+/// synchronous path beyond that future. `None` covers: no clipboard
+/// backend, no image offered, or unconvertible dimensions.
+/// (iced 0.14's clipboard API is text-only — no `read_image` — which
+/// is why the pixels come from arboard instead; see CLIPBOARD_PLAN.)
+fn fetch_clipboard_image() -> Option<ClipboardImageData> {
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    let image_data = clipboard.get_image().ok()?;
+    let width = u32::try_from(image_data.width).ok()?;
+    let height = u32::try_from(image_data.height).ok()?;
+    Some(ClipboardImageData {
+        width,
+        height,
+        rgba: image_data.into_owned_bytes().into_owned(),
+    })
+}
+
+/// Whether a paste-image request may proceed right now: editor center
+/// mode, a note open, and no active search. Pure, so the gating matrix
+/// is unit-testable; the handler maps each failing arm to a status line.
+fn paste_image_allowed(center: CenterMode, has_current: bool, search_focused: bool) -> bool {
+    center == CenterMode::Editor && has_current && !search_focused
 }
 
 /// Convert days since 1970-01-01 (proleptic Gregorian) to `(year, month, day)`.
@@ -4583,6 +4654,78 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 }
             }
         }
+        Message::PasteImageRequest => {
+            // Gating mirrors the search-focused pattern used for search
+            // keys (checked here in update, since the subscription
+            // closure cannot capture app state). Ctrl+V is deliberately
+            // NOT intercepted: the focused text_editor consumes it for
+            // text paste (Binding::Paste + capture_event in iced_widget),
+            // so the hotkey is Ctrl+Shift+V plus the pane-header button.
+            if app.search_focused {
+                app.status = "finish search first (Esc) to paste an image".to_string();
+            } else if app.current_id.is_none() {
+                app.status = "open a note first to paste an image".to_string();
+            } else if app.center != CenterMode::Editor {
+                app.status = "switch to Editor to paste an image".to_string();
+            } else {
+                app.status = "reading clipboard image…".to_string();
+                task = Task::perform(
+                    async move { fetch_clipboard_image() },
+                    Message::ClipboardImage,
+                );
+            }
+        }
+        Message::ClipboardImage(image) => {
+            // Re-check note/mode at completion (search is not re-gated:
+            // the request was already gated, and this fetch was the
+            // user's explicit action moments ago).
+            if !paste_image_allowed(app.center, app.current_id.is_some(), false) {
+                app.status = "paste image cancelled: no note open in Editor".to_string();
+            } else if let Some(image) = image {
+                match encode_png_rgba(image.width, image.height, &image.rgba) {
+                    Some(png) => {
+                        let secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let want = format!("assets/paste-{}.png", timestamp_id(secs));
+                        match app.vault.clone().map(|vault| vault.save_bytes_unique(&want, &png)) {
+                            Some(Ok(saved_id)) => {
+                                // Insert at the cursor (replaces any
+                                // selection) via the editor's Paste edit,
+                                // then let autosave persist the note; the
+                                // attachment itself is already on disk.
+                                // Bookkeeping mirrors ClipboardText above
+                                // (before/after text comparison).
+                                let embed = embed_wikilink(&saved_id);
+                                let before = app.content.text();
+                                app.content.perform(text_editor::Action::Edit(
+                                    text_editor::Edit::Paste(Arc::new(embed)),
+                                ));
+                                if app.content.text() != before {
+                                    app.dirty = true;
+                                    app.last_edit = Some(Instant::now());
+                                    refresh_derived(app);
+                                }
+                                app.status = format!("image pasted: {saved_id}");
+                            }
+                            Some(Err(e)) => {
+                                logging::log_line(&format!("paste image save failed: {e}"));
+                                app.status = format!("paste image save failed: {e}");
+                            }
+                            None => {
+                                app.status = "paste image failed: no vault open".to_string();
+                            }
+                        }
+                    }
+                    None => {
+                        app.status = "paste image failed: malformed clipboard pixel data".to_string();
+                    }
+                }
+            } else {
+                app.status = "paste image: no image on the clipboard".to_string();
+            }
+        }
         Message::WindowResized(size) => {
             app.window_size = Some(size);
         }
@@ -4788,6 +4931,8 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
 
 /// Ctrl+B / Ctrl+Shift+B toggles, Ctrl+E preview, Ctrl+O search focus,
 /// Ctrl+P command palette,
+/// Ctrl+Shift+V paste clipboard image (Ctrl+V itself is left to the
+/// editor's text paste — see PasteImageRequest handler),
 /// Ctrl+G goto-line, Ctrl+Shift+G graph,
 /// Ctrl+Shift+D open-or-create today's daily note (our binding; Obsidian
 /// leaves its daily-note hotkey unbound by default),
@@ -4876,6 +5021,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                         }
                         if c.eq_ignore_ascii_case("h") && !modifiers.shift() {
                             return Some(Message::ToggleReplace);
+                        }
+                        if c.eq_ignore_ascii_case("v") && modifiers.shift() {
+                            return Some(Message::PasteImageRequest);
                         }
                         if c.eq_ignore_ascii_case("d") && modifiers.shift() {
                             return Some(Message::OpenToday);
@@ -6167,6 +6315,7 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                 app.center == CenterMode::Graph,
                 Some(Message::ShowGraph)
             ),
+            ghost_button("Paste image", false, Some(Message::PasteImageRequest)),
         ]
         .spacing(SPACE_8);
         if app.center == CenterMode::Graph {
@@ -9668,5 +9817,50 @@ mod graph_export_tests {
         assert!(!graph_export_enabled(true, false, true));
         assert!(!graph_export_enabled(true, true, false));
         assert!(!graph_export_enabled(false, false, false));
+    }
+}
+
+#[cfg(test)]
+mod clipboard_paste_tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_id_formats_utc() {
+        assert_eq!(timestamp_id(0), "19700101-000000");
+        assert_eq!(timestamp_id(86_400), "19700102-000000");
+        assert_eq!(timestamp_id(1_700_000_000), "20231114-221320");
+        assert_eq!(timestamp_id(1_796_906_096), "20261210-123456");
+    }
+
+    #[test]
+    fn embed_wikilink_format() {
+        assert_eq!(
+            embed_wikilink("assets/paste-20261210-123456.png"),
+            "![[assets/paste-20261210-123456.png]]"
+        );
+    }
+
+    #[test]
+    fn encode_png_rgba_rejects_wrong_byte_count() {
+        // 2x2 RGBA needs exactly 16 bytes; the encoder would panic on a
+        // mismatch, so the helper must refuse first.
+        assert!(encode_png_rgba(2, 2, &[0u8; 15]).is_none());
+        assert!(encode_png_rgba(2, 2, &[0u8; 17]).is_none());
+    }
+
+    #[test]
+    fn encode_png_rgba_produces_png_signature() {
+        let png = encode_png_rgba(1, 1, &[255, 0, 0, 255]).expect("1x1 red encodes");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn paste_image_gating_matrix() {
+        use CenterMode::*;
+        assert!(paste_image_allowed(Editor, true, false));
+        assert!(!paste_image_allowed(Preview, true, false));
+        assert!(!paste_image_allowed(Graph, true, false));
+        assert!(!paste_image_allowed(Editor, false, false));
+        assert!(!paste_image_allowed(Editor, true, true));
     }
 }
