@@ -278,6 +278,9 @@ pub struct App {
     pub content: text_editor::Content,
     pub dirty: bool,
     pub last_edit: Option<Instant>,
+    /// Last accepted `CreateNote` time (debounce guard, see
+    /// `create_allowed`): rapid repeat clicks are ignored.
+    pub last_create_at: Option<Instant>,
     /// Text as last known on disk for the current note (set on load
     /// and on every successful save). Lets PollVault tell our own
     /// autosave echoes apart from external edits.
@@ -477,6 +480,7 @@ pub fn new() -> App {
         content: text_editor::Content::new(),
         dirty: false,
         last_edit: None,
+        last_create_at: None,
         last_saved_text: String::new(),
         external_changed: false,
         preview_blocks: Vec::new(),
@@ -2204,6 +2208,23 @@ fn reconcile_focus(flag: &mut bool, focused: bool) {
     *flag = focused;
 }
 
+/// Minimum spacing between accepted `CreateNote` messages: a repeat
+/// within this window is ignored, so rapid multi-clicks (or a bouncy
+/// held button) create at most one note per window.
+const CREATE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// Debounce gate for `CreateNote` (factored for tests): `None` (no
+/// create accepted yet this session) always allows; otherwise allows
+/// iff at least [`CREATE_DEBOUNCE`] has elapsed since `last`.
+fn create_allowed(last: Option<Instant>, now: Instant) -> bool {
+    match last {
+        None => true,
+        Some(last) => now
+            .checked_duration_since(last)
+            .map_or(false, |elapsed| elapsed >= CREATE_DEBOUNCE),
+    }
+}
+
 pub fn update(app: &mut App, message: Message) -> Task<Message> {
     // Shortcuts overlay open: only Esc (arrives as ClearSearch) and
     // Ctrl+/ (ToggleShortcuts) act; other keyboard-shortcut messages
@@ -2463,16 +2484,23 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.tags_expanded = !app.tags_expanded;
         }
         Message::CreateNote => {
-            if let Some(vault) = app.vault.clone() {
-                let want = "Untitled.md".to_string();
-                match vault.create_unique(&want) {
-                    Ok(id) => {
-                        reindex(app);
-                        if open_note(app, &id) {
-                            clear_search(app);
+            // Debounce rapid repeats: ignore silently within
+            // CREATE_DEBOUNCE of the last accepted create (status and
+            // the returned task -- none -- are unchanged).
+            let now = Instant::now();
+            if create_allowed(app.last_create_at, now) {
+                app.last_create_at = Some(now);
+                if let Some(vault) = app.vault.clone() {
+                    let want = "Untitled.md".to_string();
+                    match vault.create_unique(&want) {
+                        Ok(id) => {
+                            reindex(app);
+                            if open_note(app, &id) {
+                                clear_search(app);
+                            }
                         }
+                        Err(e) => app.status = format!("create failed: {e}"),
                     }
-                    Err(e) => app.status = format!("create failed: {e}"),
                 }
             }
         }
@@ -5460,6 +5488,19 @@ mod tests {
     fn merge_zero_caps() {
         // Caps honored even at zero (defensive; production callers pass 8/8).
         assert!(merge_results(vec!["a.md".into()], vec![hit("a.md", 1, "x")], 0, 0).is_empty());
+    }
+
+    #[test]
+    fn create_allowed_debounce_window() {
+        let t0 = Instant::now();
+        // No create accepted yet: always allowed.
+        assert!(create_allowed(None, t0));
+        // Inside the 500ms window: rejected (100ms and 499ms).
+        assert!(!create_allowed(Some(t0), t0 + Duration::from_millis(100)));
+        assert!(!create_allowed(Some(t0), t0 + Duration::from_millis(499)));
+        // Boundary (exactly 500ms) and well past it: allowed.
+        assert!(create_allowed(Some(t0), t0 + Duration::from_millis(500)));
+        assert!(create_allowed(Some(t0), t0 + Duration::from_secs(2)));
     }
 }
 
