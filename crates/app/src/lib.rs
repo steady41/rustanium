@@ -246,6 +246,29 @@ pub struct MatchPos {
     pub byte_col: usize,
 }
 
+/// Sort order for the inspector's Backlinks list. A session-wide user
+/// preference: persists across notes (only the filter text resets on
+/// note change — see `open_note`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BacklinkSort {
+    #[default]
+    NameAsc,
+    NameDesc,
+    RecentlyModified,
+}
+
+impl BacklinkSort {
+    /// Next mode in the cycle button's rotation:
+    /// NameAsc -> NameDesc -> RecentlyModified -> NameAsc.
+    fn next(self) -> Self {
+        match self {
+            BacklinkSort::NameAsc => BacklinkSort::NameDesc,
+            BacklinkSort::NameDesc => BacklinkSort::RecentlyModified,
+            BacklinkSort::RecentlyModified => BacklinkSort::NameAsc,
+        }
+    }
+}
+
 /// Application state. Flat by design; later waves add fields here.
 pub struct App {
     pub show_left: bool,
@@ -266,6 +289,22 @@ pub struct App {
     pub watcher: Option<Box<dyn std::any::Any + Send>>,
     pub files: Vec<String>,
     pub index: Index,
+    /// Scan modified time per note id, captured in `reindex` from
+    /// `NoteInfo.modified` (the scan otherwise discards it, keeping
+    /// only ids in `files`). Backlinks sorting reads this map instead
+    /// of statting files per frame. Missing id = unknown time (`None`
+    /// sorts last under `RecentlyModified`).
+    pub file_modified: HashMap<String, SystemTime>,
+    /// Backlinks filter text (inspector). Cleared whenever the
+    /// current note changes; see `open_note`.
+    pub backlink_filter: String,
+    /// Backlinks sort mode; persists across notes (session preference).
+    /// SHARED with the Outgoing links section (one sort mental model,
+    /// less state — see outgoing-filter patch notes).
+    pub backlink_sort: BacklinkSort,
+    /// Outgoing-links filter text (inspector). Separate from
+    /// `backlink_filter`; cleared on the same note-change sites.
+    pub outgoing_filter: String,
     /// Full texts retained from the last reindex for content search,
     /// `(note_id, text)` pairs in scan order. Ids are `String` here as
     /// everywhere in this app (`markdown_index::NoteId` is a `String`
@@ -420,6 +459,9 @@ pub enum Message {
     OpenPreviewLink(String),
     ToggleFolder(String),
     OpenTag(String),
+    BacklinkFilterChanged(String),
+    CycleBacklinkSort,
+    OutgoingFilterChanged(String),
     ToggleTagsExpanded,
     JumpToHeading(usize),
     CreateNote,
@@ -606,6 +648,10 @@ pub fn new() -> App {
         watcher,
         files: Vec::new(),
         index: Index::default(),
+        file_modified: HashMap::new(),
+        backlink_filter: String::new(),
+        backlink_sort: BacklinkSort::default(),
+        outgoing_filter: String::new(),
         note_texts: Vec::new(),
         unresolved_links: Vec::new(),
         unresolved_total: 0,
@@ -1330,6 +1376,10 @@ fn reindex(app: &mut App) {
         Ok(infos) => {
             // scan() sorts by id (vault-core); no re-sort here.
             app.files = infos.iter().map(|info| info.id.clone()).collect();
+            app.file_modified = infos
+                .iter()
+                .map(|info| (info.id.clone(), info.modified))
+                .collect();
             // Calendar funnel: `reindex` is the single place that rebuilds
             // `app.files` from a vault scan, so `daily_dates` is recomputed
             // here from the fresh ids (basename `YYYY-MM-DD.md` anywhere in
@@ -1473,6 +1523,81 @@ fn path_tail(path: &Path) -> String {
 
 fn file_label(id: &str) -> String {
     id.rsplit('/').next().unwrap_or(id).to_string()
+}
+
+/// File name without directories and without a trailing `.md`
+/// (the sort/filter label for a note id).
+fn backlink_stem(id: &str) -> String {
+    let label = file_label(id);
+    label.strip_suffix(".md").unwrap_or(&label).to_string()
+}
+
+/// Short label for the backlinks sort-cycle button.
+fn backlink_sort_label(sort: BacklinkSort) -> &'static str {
+    match sort {
+        BacklinkSort::NameAsc => "A→Z",
+        BacklinkSort::NameDesc => "Z→A",
+        BacklinkSort::RecentlyModified => "Recent",
+    }
+}
+
+/// Filter + sort note ids (with their scan modified times). Shared by
+/// the Backlinks and Outgoing links inspector sections.
+///
+/// Filter: case-insensitive substring match of the trimmed query
+/// against the full id path **and** the file stem, so `"proj"`
+/// matches `folder/Project X.md` and `"ada"` matches `Ada.md`.
+/// Empty query keeps everything.
+///
+/// Sort: `NameAsc` stem ascending (case-insensitive), then id
+/// ascending; `NameDesc` stem descending, then id ascending;
+/// `RecentlyModified` modified descending with `None` (unknown)
+/// times last, then id ascending. All ties are deterministic.
+fn filter_sort_ids(
+    items: &[(String, Option<SystemTime>)],
+    query: &str,
+    sort: BacklinkSort,
+) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    let mut matched: Vec<&(String, Option<SystemTime>)> = items
+        .iter()
+        .filter(|(id, _)| {
+            q.is_empty()
+                || id.to_lowercase().contains(&q)
+                || backlink_stem(id).to_lowercase().contains(&q)
+        })
+        .collect();
+    match sort {
+        BacklinkSort::NameAsc => matched.sort_by(|a, b| {
+            backlink_stem(&a.0)
+                .to_lowercase()
+                .cmp(&backlink_stem(&b.0).to_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        }),
+        BacklinkSort::NameDesc => matched.sort_by(|a, b| {
+            backlink_stem(&b.0)
+                .to_lowercase()
+                .cmp(&backlink_stem(&a.0).to_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        }),
+        BacklinkSort::RecentlyModified => matched.sort_by(|a, b| match (a.1, b.1) {
+            (Some(x), Some(y)) => y.cmp(&x).then_with(|| a.0.cmp(&b.0)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.0.cmp(&b.0),
+        }),
+    }
+    matched.into_iter().map(|(id, _)| id.clone()).collect()
+}
+
+/// Backlinks call-site wrapper kept from the backlinks-filter patch;
+/// the shared logic lives in `filter_sort_ids`.
+fn filter_backlinks(
+    items: &[(String, Option<SystemTime>)],
+    query: &str,
+    sort: BacklinkSort,
+) -> Vec<String> {
+    filter_sort_ids(items, query, sort)
 }
 
 /// Folder prefixes containing `id`, shallowest first:
@@ -2770,12 +2895,19 @@ fn open_note(app: &mut App, id: &str) -> bool {
     if app.dirty && !save_current(app) {
         return false;
     }
+    let prev_id = app.current_id.clone();
     let Some(vault) = app.vault.clone() else {
         return false;
     };
     match vault.load(&id.to_string()) {
         Ok(text) => {
             app.current_id = Some(id.to_string());
+            // Backlinks/outgoing filters are per-note: clear them when
+            // the current note actually changes (sort mode persists).
+            if prev_id.as_deref() != Some(id) {
+                app.backlink_filter.clear();
+                app.outgoing_filter.clear();
+            }
             // Auto-reveal: expand every folder containing the opened
             // file in the tree (selection row must be visible).
             for ancestor in ancestor_paths(id) {
@@ -3685,6 +3817,15 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.search_focused = true;
             rebuild_search(app);
         }
+        Message::BacklinkFilterChanged(query) => {
+            app.backlink_filter = query;
+        }
+        Message::CycleBacklinkSort => {
+            app.backlink_sort = app.backlink_sort.next();
+        }
+        Message::OutgoingFilterChanged(query) => {
+            app.outgoing_filter = query;
+        }
         Message::JumpToHeading(line_no) => {
             // Approach (iced 0.14.0, docs.rs `widget::text_editor`):
             // `Content::move_to(&mut self, cursor: Cursor)` is the only
@@ -3789,6 +3930,8 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         }
                         reindex(app);
                         app.current_id = Some(new_id.clone());
+                        app.backlink_filter.clear(); // current note changed (renamed)
+                        app.outgoing_filter.clear(); // current note changed (renamed)
                         if let Ok(text) = vault.load(&new_id) {
                             app.content = text_editor::Content::with_text(&text);
                             app.last_saved_text = text;
@@ -3812,6 +3955,8 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                     Ok(()) => {
                         reindex(app);
                         app.current_id = None;
+                        app.backlink_filter.clear(); // current note changed (deleted)
+                        app.outgoing_filter.clear(); // current note changed (deleted)
                         app.content = text_editor::Content::new();
                         app.dirty = false;
                         app.last_edit = None;
@@ -4103,6 +4248,8 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         }
                     } else {
                         app.current_id = None;
+                        app.backlink_filter.clear(); // current note changed (deleted on disk)
+                        app.outgoing_filter.clear(); // current note changed (deleted on disk)
                         app.content = text_editor::Content::new();
                         app.dirty = false;
                         app.last_edit = None;
@@ -5420,6 +5567,29 @@ fn visible_unlinked(list: &[String], cap: usize) -> (usize, usize) {
     (shown, list.len() - shown)
 }
 
+/// Shared filter+sort header row for the Backlinks and Outgoing links
+/// inspector sections: section title + 120px filter input + sort-cycle
+/// button (dispatches the shared `CycleBacklinkSort`).
+fn filter_sort_header<'a>(
+    title: &str,
+    filter: &str,
+    sort: BacklinkSort,
+    on_input: fn(String) -> Message,
+) -> Element<'a, Message> {
+    row![
+        section_header(title),
+        text_input("Filter…", filter)
+            .style(theme::search_style)
+            .padding([SPACE_4, SPACE_8])
+            .width(120.0)
+            .on_input(on_input),
+        ghost_button(backlink_sort_label(sort), false, Some(Message::CycleBacklinkSort)),
+    ]
+    .spacing(SPACE_8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
 fn right_inspector(app: &App) -> Element<'_, Message> {
     let current = app.current_id.clone();
 
@@ -5432,14 +5602,53 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
         .map(|id| app.index.outgoing(id))
         .unwrap_or_default();
 
-    let mut back_col = column![section_header("Backlinks")].spacing(SPACE_8);
+    // Backlinks are computed from the index on the fly (no stored list
+    // to refresh), enriched with scan modified times, then filtered/
+    // sorted purely. The filter row only renders when the unfiltered
+    // list is non-empty; the sort mode persists across notes.
+    let backlink_items: Vec<(String, Option<SystemTime>)> = backlinks
+        .iter()
+        .map(|id| (id.clone(), app.file_modified.get(id).copied()))
+        .collect();
+    let filtered_backlinks =
+        filter_backlinks(&backlink_items, &app.backlink_filter, app.backlink_sort);
+
+    // Outgoing links: same view-computed enrichment + shared pure
+    // filter/sort (separate filter text, shared sort mode).
+    let outgoing_items: Vec<(String, Option<SystemTime>)> = outgoing
+        .iter()
+        .map(|id| (id.clone(), app.file_modified.get(id).copied()))
+        .collect();
+    let filtered_outgoing =
+        filter_sort_ids(&outgoing_items, &app.outgoing_filter, app.backlink_sort);
+
+    let mut back_col = column![].spacing(SPACE_8);
     if current.is_none() {
+        back_col = back_col.push(section_header("Backlinks"));
         back_col = back_col.push(ui_text("Open a note from Files to see its backlinks").size(13).color(TEXT_MUTED));
     } else if backlinks.is_empty() {
+        back_col = back_col.push(section_header("Backlinks"));
         back_col = back_col.push(ui_text("None yet — link to this note from another note with [[…]]").size(13).color(TEXT_MUTED));
     } else {
-        for id in &backlinks {
-            back_col = back_col.push(note_button(id, false));
+        back_col = back_col.push(filter_sort_header(
+            "Backlinks",
+            &app.backlink_filter,
+            app.backlink_sort,
+            Message::BacklinkFilterChanged,
+        ));
+        if filtered_backlinks.is_empty() {
+            back_col = back_col.push(ui_text("No matches").size(13).color(TEXT_MUTED));
+        } else {
+            for id in filtered_backlinks.iter().take(30) {
+                back_col = back_col.push(note_button(id, false));
+            }
+            if filtered_backlinks.len() > 30 {
+                back_col = back_col.push(
+                    ui_text(format!("+{} more", filtered_backlinks.len() - 30))
+                        .size(13)
+                        .color(TEXT_MUTED),
+                );
+            }
         }
     }
 
@@ -5458,15 +5667,34 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
             unlinked_col.push(ui_text(format!("+{hidden} more")).size(12).color(TEXT_MUTED));
     }
 
-    let mut out_col = column![section_header("Outgoing links")].spacing(SPACE_8);
+    let mut out_col = column![].spacing(SPACE_8);
     if current.is_none() {
+        out_col = out_col.push(section_header("Outgoing links"));
         out_col =
             out_col.push(ui_text("Open a note from Files to see its links").size(13).color(TEXT_MUTED));
     } else if outgoing.is_empty() {
+        out_col = out_col.push(section_header("Outgoing links"));
         out_col = out_col.push(ui_text("None yet — link to another note with [[…]]").size(13).color(TEXT_MUTED));
     } else {
-        for id in &outgoing {
-            out_col = out_col.push(note_button(id, false));
+        out_col = out_col.push(filter_sort_header(
+            "Outgoing links",
+            &app.outgoing_filter,
+            app.backlink_sort,
+            Message::OutgoingFilterChanged,
+        ));
+        if filtered_outgoing.is_empty() {
+            out_col = out_col.push(ui_text("No matches").size(13).color(TEXT_MUTED));
+        } else {
+            for id in filtered_outgoing.iter().take(30) {
+                out_col = out_col.push(note_button(id, false));
+            }
+            if filtered_outgoing.len() > 30 {
+                out_col = out_col.push(
+                    ui_text(format!("+{} more", filtered_outgoing.len() - 30))
+                        .size(13)
+                        .color(TEXT_MUTED),
+                );
+            }
         }
     }
 
@@ -7532,6 +7760,179 @@ mod tests {
         assert_eq!(kw.len(), 1);
         assert_eq!(kw[0].item.id, "create-note");
         assert!(rank("zzzzqq", &candidates).is_empty());
+    }
+    // -- backlinks filter/sort (wave4 outgoing-filter prerequisite port) --
+    // Reuses the existing `at(secs) -> SystemTime` helper above (wrapped
+    // in `Some(..)` here); do not redefine it in this module.
+    fn sample_items() -> Vec<(String, Option<SystemTime>)> {
+        vec![
+            ("Projects/Alpha.md".to_string(), Some(at(30))),
+            ("Ada.md".to_string(), Some(at(10))),
+            ("projects/Beta Note.md".to_string(), Some(at(20))),
+            ("Zebra.md".to_string(), None),
+        ]
+    }
+
+    #[test]
+    fn filter_by_stem_and_empty_query() {
+        // Empty query keeps everything (sorted NameAsc here).
+        assert_eq!(
+            filter_backlinks(&sample_items(), "", BacklinkSort::NameAsc),
+            vec![
+                "Ada.md".to_string(),
+                "Projects/Alpha.md".to_string(),
+                "projects/Beta Note.md".to_string(),
+                "Zebra.md".to_string(),
+            ]
+        );
+        // Stem substring.
+        assert_eq!(
+            filter_backlinks(&sample_items(), "alpha", BacklinkSort::NameAsc),
+            vec!["Projects/Alpha.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn filter_by_folder_segment_case_insensitive() {
+        // Query matches the folder segment of the full id path.
+        assert_eq!(
+            filter_backlinks(&sample_items(), "proj", BacklinkSort::NameAsc),
+            vec![
+                "Projects/Alpha.md".to_string(),
+                "projects/Beta Note.md".to_string(),
+            ]
+        );
+        // Case-insensitive against stem and path.
+        assert_eq!(
+            filter_backlinks(&sample_items(), "ADA", BacklinkSort::NameAsc),
+            vec!["Ada.md".to_string()]
+        );
+        assert_eq!(
+            filter_backlinks(&sample_items(), "ZEBRA", BacklinkSort::NameAsc),
+            vec!["Zebra.md".to_string()]
+        );
+        // No match -> empty (view renders "No matches").
+        assert!(filter_backlinks(&sample_items(), "nope", BacklinkSort::NameAsc).is_empty());
+        // Whitespace-only query behaves like empty.
+        assert_eq!(
+            filter_backlinks(&sample_items(), "  ", BacklinkSort::NameAsc).len(),
+            4
+        );
+    }
+
+    #[test]
+    fn sort_orders_name_and_recent() {
+        // NameDesc reverses the stem order (id-asc ties unaffected here).
+        assert_eq!(
+            filter_backlinks(&sample_items(), "", BacklinkSort::NameDesc),
+            vec![
+                "Zebra.md".to_string(),
+                "projects/Beta Note.md".to_string(),
+                "Projects/Alpha.md".to_string(),
+                "Ada.md".to_string(),
+            ]
+        );
+        // RecentlyModified: newest first, unknown (None) last.
+        assert_eq!(
+            filter_backlinks(&sample_items(), "", BacklinkSort::RecentlyModified),
+            vec![
+                "Projects/Alpha.md".to_string(), // t=30
+                "projects/Beta Note.md".to_string(), // t=20
+                "Ada.md".to_string(),            // t=10
+                "Zebra.md".to_string(),          // None -> last
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_recent_tie_breaks_by_id_and_none_group() {
+        let items = vec![
+            ("b.md".to_string(), Some(at(5))),
+            ("a.md".to_string(), Some(at(5))),
+            ("d.md".to_string(), None),
+            ("c.md".to_string(), None),
+        ];
+        assert_eq!(
+            filter_backlinks(&items, "", BacklinkSort::RecentlyModified),
+            vec![
+                "a.md".to_string(),
+                "b.md".to_string(),
+                "c.md".to_string(),
+                "d.md".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_cycle_and_labels() {
+        assert_eq!(BacklinkSort::default(), BacklinkSort::NameAsc);
+        assert_eq!(BacklinkSort::NameAsc.next(), BacklinkSort::NameDesc);
+        assert_eq!(BacklinkSort::NameDesc.next(), BacklinkSort::RecentlyModified);
+        assert_eq!(BacklinkSort::RecentlyModified.next(), BacklinkSort::NameAsc);
+        assert_eq!(backlink_sort_label(BacklinkSort::NameAsc), "A→Z");
+        assert_eq!(backlink_sort_label(BacklinkSort::NameDesc), "Z→A");
+        assert_eq!(backlink_sort_label(BacklinkSort::RecentlyModified), "Recent");
+    }
+
+    // -- outgoing links filter/sort (shared core, own filter text) --
+    #[test]
+    fn outgoing_filter_folder_segment() {
+        // Outgoing ids of a hub note: folder-segment query matches the
+        // path prefix; stem query matches the file name.
+        let items = vec![
+            ("Projects/Rustanium.md".to_string(), None),
+            ("People/Ada.md".to_string(), None),
+            ("Projects/Roadmap.md".to_string(), None),
+        ];
+        assert_eq!(
+            filter_sort_ids(&items, "projects/", BacklinkSort::NameAsc),
+            vec![
+                "Projects/Roadmap.md".to_string(),
+                "Projects/Rustanium.md".to_string()
+            ]
+        );
+        assert_eq!(
+            filter_sort_ids(&items, "ada", BacklinkSort::NameAsc),
+            vec!["People/Ada.md".to_string()]
+        );
+        assert!(filter_sort_ids(&items, "zzzqqq", BacklinkSort::NameAsc).is_empty());
+    }
+
+    #[test]
+    fn outgoing_sort_recent_uses_shared_mode() {
+        let items = vec![
+            ("People/Ada.md".to_string(), Some(at(10))),
+            ("Zebra.md".to_string(), None),
+            ("Projects/Rustanium.md".to_string(), Some(at(30))),
+        ];
+        assert_eq!(
+            filter_sort_ids(&items, "", BacklinkSort::RecentlyModified),
+            vec![
+                "Projects/Rustanium.md".to_string(),
+                "People/Ada.md".to_string(),
+                "Zebra.md".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn filter_backlinks_wrapper_matches_shared_core() {
+        let items = vec![
+            ("Projects/Rustanium.md".to_string(), Some(at(30))),
+            ("Projects/Roadmap.md".to_string(), Some(at(20))),
+            ("People/Ada.md".to_string(), None),
+        ];
+        for sort in [
+            BacklinkSort::NameAsc,
+            BacklinkSort::NameDesc,
+            BacklinkSort::RecentlyModified,
+        ] {
+            assert_eq!(
+                filter_backlinks(&items, "proj", sort),
+                filter_sort_ids(&items, "proj", sort),
+                "{sort:?}"
+            );
+        }
     }
 }
 
