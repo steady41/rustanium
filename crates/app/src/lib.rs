@@ -86,7 +86,9 @@ const ICON_X: &[u8] = include_bytes!("../assets/icons/x.svg");
 /// oversized notes are simply absent from `search_contents` results).
 const MAX_TEXT_BYTES: usize = 512 * 1024;
 /// Max unlinked-mention rows shown in the inspector (rest is "+N more").
-const UNLINKED_MAX_SHOWN: usize = 20;
+/// 5, not 20: at 20 this section alone pushed Tags/Outline/Stats below
+/// the fold (UI screenshot audit R1; Stats/Home caps are 5/3 likewise).
+const UNLINKED_MAX_SHOWN: usize = 5;
 /// Max unresolved-link rows stored for the inspector dashboard
 /// (the true total is counted separately for the "+N more" row).
 const UNRESOLVED_CAP: usize = 200;
@@ -8550,6 +8552,10 @@ mod tests {
     #[test]
     fn visible_unlinked_caps_and_counts() {
         let list: Vec<String> = (0..25).map(|i| format!("n{i}.md")).collect();
+        // Inspector cap pinned at 5 (audit R1): 20 rows pushed the
+        // sections below Unlinked mentions under the fold.
+        assert_eq!(UNLINKED_MAX_SHOWN, 5);
+        assert_eq!(visible_unlinked(&list, UNLINKED_MAX_SHOWN), (5, 20));
         assert_eq!(visible_unlinked(&list, 20), (20, 5));
         assert_eq!(visible_unlinked(&list, 25), (25, 0));
         assert_eq!(visible_unlinked(&list, 100), (25, 0));
