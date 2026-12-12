@@ -414,6 +414,20 @@ pub struct App {
     /// line_no, ATX level), parallel to `current_headings`. Set by
     /// `refresh_derived` from the same parse as `current_headings`.
     pub current_heading_infos: Vec<HeadingInfo>,
+    /// Whole parse of the current note (single source for the
+    /// Properties section: tags/aliases/word_goal), set alongside
+    /// `current_headings` in `refresh_derived`; `None` when no note is
+    /// open. Tags here are the parser's merged frontmatter+inline list
+    /// (the parser does not retain their sources separately).
+    pub current_parsed: Option<ParsedNote>,
+    /// Word count of the current buffer, computed in `refresh_derived`
+    /// from the text clone already made there (for the Properties goal
+    /// line; the status bar keeps its own existing computation).
+    pub current_word_count: usize,
+    /// Word-count goal from the current note's frontmatter (`goal:` /
+    /// `wordgoal:` via `markdown_index`), set in `refresh_derived`.
+    /// `None` when the note declares no (valid) goal.
+    pub current_goal: Option<u32>,
     // Quick switcher.
     pub search_query: String,
     pub search_focused: bool,
@@ -713,6 +727,9 @@ pub fn new() -> App {
         find_index: 0,
         editor_font_size: EDITOR_FONT_DEFAULT,
         current_heading_infos: Vec::new(),
+        current_parsed: None,
+        current_word_count: 0,
+        current_goal: None,
         search_query: String::new(),
         search_focused: false,
         goto_open: false,
@@ -1699,6 +1716,19 @@ fn orphan_more_label(total: usize, shown: usize) -> Option<String> {
     }
 }
 
+/// Whether the Properties section should render at all: a note is open
+/// (checked by the caller) and it declares at least one property —
+/// any tags, any aliases, or a word goal. Pure; unit-tested.
+fn has_props(tags: &[String], aliases: &[String], goal: Option<u32>) -> bool {
+    !tags.is_empty() || !aliases.is_empty() || goal.is_some()
+}
+
+/// Word-goal progress line for Properties, delegating to
+/// `word_goal_label`. `None` when there is no goal. Pure; unit-tested.
+fn props_word_line(words: usize, goal: Option<u32>) -> Option<String> {
+    goal.map(|_| word_goal_label(words, goal))
+}
+
 // Sidebar tag browser: collapsed shows the first 12 rows (alphabetical —
 // all_tags order, not by count) with a "Show all ({total})" toggle;
 // expanded renders up to 200 rows and a muted "+{hidden} more" line
@@ -2532,6 +2562,8 @@ fn refresh_derived(app: &mut App) {
     app.preview_blocks = render_preview(&text);
     let parsed = parse_note(&text);
     app.current_headings = parsed.headings.clone();
+    app.current_word_count = text.split_whitespace().count();
+    app.current_goal = parsed.word_goal;
     // Single recompute site for find matches: refresh_derived runs on
     // open_note, external reload, rename/delete reloads and every
     // effective edit, so find state stays in sync with the buffer
@@ -2541,13 +2573,24 @@ fn refresh_derived(app: &mut App) {
     // patch is applied to markdown-index. Fallback (should not happen
     // then): if infos are missing but titles exist, derive positions by
     // scanning the text for the titles in order, instead of panicking
-    // or leaving the outline without jump targets.
+    // or leaving the outline without jump targets. Cloned (not moved)
+    // so the whole parse can be retained below for Properties.
     app.current_heading_infos = if parsed.heading_infos.is_empty()
         && !parsed.headings.is_empty()
     {
         fallback_heading_infos(&text, &parsed.headings)
     } else {
-        parsed.heading_infos
+        parsed.heading_infos.clone()
+    };
+    // Single retention site for the current parse: every load/edit/
+    // reload path already funnels through refresh_derived, so the
+    // Properties section never needs its own parse. Cleared when no
+    // note is open (delete-current path calls this with current_id
+    // already taken, so headings/props both reset together).
+    app.current_parsed = if app.current_id.is_some() {
+        Some(parsed)
+    } else {
+        None
     };
     // wave4-cluster6 unlinked-panel zone (own zone; runs in refresh_derived, never view()):
     // Unlinked mentions of the open note. Cost: O(total retained text)
@@ -5868,6 +5911,60 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
         }
     }
 
+    // Properties (read-only section, from `current_parsed` retained by
+    // refresh_derived). Hidden entirely when no note is open or the note
+    // declares no tags/aliases/word-goal (`has_props`). Tags are the
+    // parser's merged frontmatter+inline list — the parser does not
+    // retain the two sources separately.
+    let props_visible = current.is_some()
+        && app
+            .current_parsed
+            .as_ref()
+            .is_some_and(|p| has_props(&p.tags, &p.aliases, p.word_goal));
+    let mut props_col = column![section_header("Properties")].spacing(SPACE_8);
+    if props_visible {
+        if let Some(parsed) = app.current_parsed.as_ref() {
+            if !parsed.tags.is_empty() {
+                props_col = props_col.push(ui_text("Tags").size(12).color(TEXT_MUTED));
+                for tag in &parsed.tags {
+                    // Dispatch convention matches the Tags section/stats
+                    // rows: OpenTag with the bare tag (no '#'); the '#'
+                    // here is display only.
+                    props_col = props_col.push(
+                        ghost_button(
+                            format!("#{tag}"),
+                            false,
+                            Some(Message::OpenTag(tag.clone())),
+                        )
+                        .width(Fill),
+                    );
+                }
+            }
+            if !parsed.aliases.is_empty() {
+                props_col = props_col.push(ui_text("Aliases").size(12).color(TEXT_MUTED));
+                for alias in &parsed.aliases {
+                    // Plain muted text by decision: an alias is neither a
+                    // tag (OpenTag would wrongly apply the tag filter) nor
+                    // a title (SearchChanged would yank focus to the
+                    // switcher for a lookup aliases don't participate in).
+                    props_col =
+                        props_col.push(ui_text(alias.clone()).size(13).color(TEXT_MUTED));
+                }
+            }
+            if let Some(line) = props_word_line(app.current_word_count, parsed.word_goal) {
+                props_col = props_col.push(ui_text(line).size(13).color(TEXT_PRIMARY));
+            }
+            // File row: path only. NoteInfo.modified is not retained in
+            // App state (reindex keeps ids only), and view() must not
+            // add stat calls — mtime display is a follow-up.
+            props_col = props_col.push(
+                ui_text(current.clone().unwrap_or_default())
+                    .size(12)
+                    .color(TEXT_MUTED),
+            );
+        }
+    }
+
     // Vault stats (cached at reindex time; see `vault_stats` field).
     let mut stats_col = column![section_header("Stats")].spacing(SPACE_8);
     match &app.vault_stats {
@@ -5940,13 +6037,16 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
     if app.unresolved_total > 0 {
         body_col = body_col.push(Element::from(unresolved_col));
     }
-    let body = scrollable(
-        body_col
-            .push(Element::from(tags_col))
-            .push(Element::from(outline_col))
-            .push(Element::from(stats_col)),
-    )
-    .height(Fill);
+    // Inspector order: Backlinks -> Unlinked mentions (if any) ->
+    // Outgoing -> Unresolved (if any) -> Tags -> Outline ->
+    // Properties (if any) -> Stats.
+    let mut body_col = body_col
+        .push(Element::from(tags_col))
+        .push(Element::from(outline_col));
+    if props_visible {
+        body_col = body_col.push(Element::from(props_col));
+    }
+    let body = scrollable(body_col.push(Element::from(stats_col))).height(Fill);
 
     container(body)
         .width(RIGHT_WIDTH)
@@ -6005,6 +6105,19 @@ fn selection_label(selected: &str) -> Option<String> {
     Some(format!("Sel {chars} {char_word} · {words} {word_word}"))
 }
 
+/// Status-bar word-count segment. Without a goal this is exactly the
+/// historical `"{words} words"`; with one it reads `"{words} / {goal}
+/// words"`, plus ` · goal reached` once `words >= goal`. Pure; tested.
+fn word_goal_label(words: usize, goal: Option<u32>) -> String {
+    match goal {
+        None => format!("{words} words"),
+        Some(goal) if (words as u64) >= u64::from(goal) => {
+            format!("{words} / {goal} words · goal reached")
+        }
+        Some(goal) => format!("{words} / {goal} words"),
+    }
+}
+
 fn status_bar(app: &App) -> Element<'_, Message> {
     let vault_name = app
         .vault_path
@@ -6059,7 +6172,9 @@ fn status_bar(app: &App) -> Element<'_, Message> {
         ui_text(format!("{} notes", app.files.len()))
             .size(12)
             .color(TEXT_MUTED),
-        ui_text(format!("{words} words")).size(12).color(TEXT_MUTED),
+        ui_text(word_goal_label(words, app.current_goal))
+            .size(12)
+            .color(TEXT_MUTED),
         ui_text(ln_col).size(12).color(TEXT_MUTED),
     ];
     if let Some(sel) = sel_label {
@@ -8050,6 +8165,77 @@ mod tests {
         assert_eq!(effective_scope(GraphScope::Local, true), GraphScope::Local);
         assert_eq!(effective_scope(GraphScope::Global, false), GraphScope::Global);
         assert_eq!(effective_scope(GraphScope::Global, true), GraphScope::Global);
+    }
+
+    // -- properties panel helpers ------------------------------------------
+    //
+    // Pure visibility/word-line logic only; inspector rendering and the
+    // refresh_derived retention wiring are GUI-only (manual QA).
+
+    #[test]
+    fn properties_has_props_any_source_shows_section() {
+        let none: Vec<String> = Vec::new();
+        let tag = vec!["health".to_string()];
+        let alias = vec!["Wellness".to_string()];
+        assert!(!has_props(&none, &none, None));
+        assert!(has_props(&tag, &none, None));
+        assert!(has_props(&none, &alias, None));
+        assert!(has_props(&none, &none, Some(500)));
+        assert!(has_props(&tag, &alias, Some(500)));
+    }
+
+    #[test]
+    fn properties_word_line_delegates_to_word_goal_label() {
+        assert_eq!(props_word_line(320, None), None);
+        assert_eq!(
+            props_word_line(320, Some(500)),
+            Some("320 / 500 words".to_string())
+        );
+        assert_eq!(
+            props_word_line(500, Some(500)),
+            Some("500 / 500 words · goal reached".to_string())
+        );
+    }
+
+    #[test]
+    fn properties_word_goal_label_without_and_over_goal() {
+        // Direct branches props_word_line never reaches (it only calls
+        // word_goal_label with Some(goal)): no goal, and over-goal.
+        assert_eq!(word_goal_label(12, None), "12 words");
+        assert_eq!(word_goal_label(0, None), "0 words");
+        assert_eq!(
+            word_goal_label(650, Some(500)),
+            "650 / 500 words · goal reached"
+        );
+    }
+
+    // -- word goal status-bar label -----------------------------------------
+
+    #[test]
+    fn word_goal_label_without_goal_is_plain_word_count() {
+        assert_eq!(word_goal_label(12, None), "12 words");
+        assert_eq!(word_goal_label(0, None), "0 words");
+    }
+
+    #[test]
+    fn word_goal_label_under_goal_shows_progress() {
+        assert_eq!(word_goal_label(320, Some(500)), "320 / 500 words");
+    }
+
+    #[test]
+    fn word_goal_label_at_goal_is_reached() {
+        assert_eq!(
+            word_goal_label(500, Some(500)),
+            "500 / 500 words · goal reached"
+        );
+    }
+
+    #[test]
+    fn word_goal_label_over_goal_is_reached() {
+        assert_eq!(
+            word_goal_label(650, Some(500)),
+            "650 / 500 words · goal reached"
+        );
     }
 }
 
