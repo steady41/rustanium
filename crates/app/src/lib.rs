@@ -4875,7 +4875,7 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
         .push(calendar_view(app));
     // Tag browser below the calendar, above Rename/Delete. Hidden
     // entirely when the vault has no tags (unlike the inspector Tags
-    // section, which shows a "No tags yet" placeholder): an empty vault
+    // section, which shows a tags placeholder): an empty vault
     // sidebar should not spend fixed height on a dead section.
     if !app.all_tags_list.is_empty() {
         parts = parts.push(tags_sidebar_view(app));
@@ -4947,7 +4947,7 @@ fn home_dashboard(app: &App) -> Element<'_, Message> {
         .filter(|id| app.files.contains(id))
         .collect();
     if recents.is_empty() {
-        recents_col = recents_col.push(text("No recent notes yet").size(13).color(TEXT_MUTED));
+        recents_col = recents_col.push(text("None yet — notes you open will show up here").size(13).color(TEXT_MUTED));
     } else {
         for id in &recents {
             let parent = match id.rfind('/') {
@@ -4964,7 +4964,7 @@ fn home_dashboard(app: &App) -> Element<'_, Message> {
     if let Some(s) = &app.vault_stats {
         let mut linked_col = column![section_header("Most linked")].spacing(SPACE_8);
         if s.most_linked.is_empty() {
-            linked_col = linked_col.push(text("No links yet").size(13).color(TEXT_MUTED));
+            linked_col = linked_col.push(text("None yet — link notes together with [[…]]").size(13).color(TEXT_MUTED));
         } else {
             for (id, count) in s.most_linked.iter().take(5) {
                 linked_col = linked_col.push(home_note_button(id, &format!("({count})")));
@@ -4995,7 +4995,9 @@ fn home_dashboard(app: &App) -> Element<'_, Message> {
             ghost_button("New note", false, Some(Message::CreateNote)),
         ]
         .spacing(SPACE_8),
-        text("Press Ctrl+O to search").size(13).color(TEXT_MUTED),
+        text("Ctrl+O to search — type to filter, arrows + Enter to open")
+            .size(13)
+            .color(TEXT_MUTED),
     ]
     .spacing(SPACE_8);
     col = col.push(actions);
@@ -5046,14 +5048,14 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                     &app.graph_degrees,
                     app.graph_viewport,
                 ),
-                _ => text("No graph data — open the graph from a vault with notes")
+                _ => text("No graph yet — add notes and link them with [[…]]")
                     .size(14)
                     .color(TEXT_MUTED)
                     .into(),
             },
             CenterMode::Preview => {
                 if app.current_id.is_none() {
-                    text("Open a note to preview it")
+                    text("Open a note from Files to preview it")
                         .size(14)
                         .color(TEXT_MUTED)
                         .into()
@@ -5082,7 +5084,7 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                 let editor = mouse_area(
                     text_editor(&app.content)
                         .id(EDITOR_ID)
-                        .placeholder("Write markdown…")
+                        .placeholder("Start writing in markdown…")
                         .on_action(Message::EditorAction)
                         .highlight_with::<MarkdownHighlighter>(
                             MarkdownSettings {
@@ -5304,9 +5306,9 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
 
     let mut back_col = column![section_header("Backlinks")].spacing(SPACE_8);
     if current.is_none() {
-        back_col = back_col.push(text("Open a note to see backlinks").size(13).color(TEXT_MUTED));
+        back_col = back_col.push(text("Open a note from Files to see its backlinks").size(13).color(TEXT_MUTED));
     } else if backlinks.is_empty() {
-        back_col = back_col.push(text("No backlinks yet").size(13).color(TEXT_MUTED));
+        back_col = back_col.push(text("None yet — link to this note from another note with [[…]]").size(13).color(TEXT_MUTED));
     } else {
         for id in &backlinks {
             back_col = back_col.push(note_button(id, false));
@@ -5331,9 +5333,9 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
     let mut out_col = column![section_header("Outgoing links")].spacing(SPACE_8);
     if current.is_none() {
         out_col =
-            out_col.push(text("Open a note to see its links").size(13).color(TEXT_MUTED));
+            out_col.push(text("Open a note from Files to see its links").size(13).color(TEXT_MUTED));
     } else if outgoing.is_empty() {
-        out_col = out_col.push(text("No outgoing links").size(13).color(TEXT_MUTED));
+        out_col = out_col.push(text("None yet — link to another note with [[…]]").size(13).color(TEXT_MUTED));
     } else {
         for id in &outgoing {
             out_col = out_col.push(note_button(id, false));
@@ -5370,7 +5372,7 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
     let mut tags_col = column![section_header("Tags")].spacing(SPACE_8);
     let all_tags = app.index.all_tags();
     if all_tags.is_empty() {
-        tags_col = tags_col.push(text("No tags yet").size(13).color(TEXT_MUTED));
+        tags_col = tags_col.push(text("None yet — add a #tag in any note").size(13).color(TEXT_MUTED));
     } else {
         for (tag, notes) in &all_tags {
             tags_col = tags_col.push(
@@ -5387,9 +5389,9 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
     let mut outline_col = column![section_header("Outline")].spacing(SPACE_8);
     if current.is_none() {
         outline_col =
-            outline_col.push(text("Open a note to see its outline").size(13).color(TEXT_MUTED));
+            outline_col.push(text("Open a note from Files to see its outline").size(13).color(TEXT_MUTED));
     } else if app.current_heading_infos.is_empty() {
-        outline_col = outline_col.push(text("No headings").size(13).color(TEXT_MUTED));
+        outline_col = outline_col.push(text("None yet — start a heading with # in this note").size(13).color(TEXT_MUTED));
     } else {
         for info in &app.current_heading_infos {
             // Indent by ATX level: (level-1)*8px on top of the base
@@ -5415,11 +5417,11 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
     match &app.vault_stats {
         None => {
             stats_col =
-                stats_col.push(text("No statistics yet").size(13).color(TEXT_MUTED));
+                stats_col.push(text("No stats yet — they'll appear once notes are indexed").size(13).color(TEXT_MUTED));
         }
         Some(s) if s.notes == 0 => {
             stats_col =
-                stats_col.push(text("No statistics yet").size(13).color(TEXT_MUTED));
+                stats_col.push(text("No notes yet — stats will appear once you add one").size(13).color(TEXT_MUTED));
         }
         Some(s) => {
             stats_col =
@@ -5427,7 +5429,7 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
             stats_col = stats_col.push(section_header("Most linked"));
             if s.most_linked.is_empty() {
                 stats_col =
-                    stats_col.push(text("No links yet").size(13).color(TEXT_MUTED));
+                    stats_col.push(text("None yet — link notes together with [[…]]").size(13).color(TEXT_MUTED));
             } else {
                 for (id, count) in s.most_linked.iter().take(5) {
                     stats_col = stats_col.push(stats_note_button(
@@ -5439,7 +5441,7 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
             stats_col = stats_col.push(section_header("Top tags"));
             if s.most_tagged.is_empty() {
                 stats_col =
-                    stats_col.push(text("No tags yet").size(13).color(TEXT_MUTED));
+                    stats_col.push(text("None yet — add a #tag in any note").size(13).color(TEXT_MUTED));
             } else {
                 for (tag, count) in s.most_tagged.iter().take(5) {
                     stats_col = stats_col.push(
