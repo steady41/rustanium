@@ -25,9 +25,9 @@ use iced::keyboard::{
     Key,
 };
 use iced::widget::{button, column, container, mouse_area, pane_grid, row, scrollable, stack, text, text_editor, text_input};
-use iced::{Alignment, Color, Element, Fill, Point, Size, Subscription, Task, Theme};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Point, Size, Subscription, Task, Theme};
 use markdown_index::{find_unlinked_mentions, parse_note, HeadingInfo, Index, NoteId, ParsedNote, VaultStats};
-use switcher::{rank, search_contents, Candidate, PaletteState, RecentNotes, SearchHit};
+use switcher::{rank, search_contents, Candidate, PaletteState, RecentNotes, ScoredCandidate, SearchHit};
 use vault_core::{Vault, VaultEvent};
 
 mod graph_adapter;
@@ -38,8 +38,8 @@ pub mod logging;
 pub mod theme;
 
 use theme::{
-    ACCENT, SPACE_12, SPACE_16, SPACE_24, SPACE_4, SPACE_8, SURFACE_CANVAS, SURFACE_SIDEBAR,
-    TEXT_MUTED, TEXT_PRIMARY,
+    ACCENT, BORDER, RADIUS_MD, SPACE_12, SPACE_16, SPACE_24, SPACE_4, SPACE_8, SURFACE_CANVAS,
+    SURFACE_FLOATING, SURFACE_SIDEBAR, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 const LEFT_WIDTH: f32 = 240.0;
@@ -47,6 +47,7 @@ const RIGHT_WIDTH: f32 = 260.0;
 const SEARCH_ID: iced::widget::Id = iced::widget::Id::new("rustanium-search");
 const FIND_ID: iced::widget::Id = iced::widget::Id::new("rustanium-find");
 const REPLACE_ID: iced::widget::Id = iced::widget::Id::new("rustanium-replace");
+const PALETTE_ID: iced::widget::Id = iced::widget::Id::new("rustanium-palette");
 const EDITOR_ID: iced::widget::Id = iced::widget::Id::new("rustanium-editor");
 const GOTO_ID: iced::widget::Id = iced::widget::Id::new("rustanium-goto");
 const GRAPH_MIN_SCALE: f32 = 0.05;
@@ -73,9 +74,10 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+B", "Toggle file sidebar"),
     ("Ctrl+E", "Switch editor / preview"),
     ("Ctrl+O", "Focus search"),
+    ("Ctrl+P", "Toggle command palette"),
     ("Ctrl+S", "Save current note now"),
     ("Ctrl+Shift+B", "Toggle inspector"),
-    ("Esc", "Clear search (or close this panel)"),
+    ("Esc", "Close palette / clear search (or close this panel)"),
     ("↑", "Previous search result"),
     ("↓", "Next search result"),
 ];
@@ -336,6 +338,12 @@ pub struct App {
     pub replace_query: String,
     pub palette: PaletteState,
     pub search_results: Vec<DropdownItem>,
+    // Ctrl+P command palette overlay. `command_palette` is separate from
+    // `palette` above, which remains the quick-switcher search state.
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub command_palette: PaletteState,
+    pub palette_results: Vec<ScoredCandidate>,
     pub tag_filter: Option<String>,
     pub recent: RecentNotes,
     // Center pane mode + graph.
@@ -381,6 +389,9 @@ pub enum Message {
     SearchArrowQueried { focused: bool, up: bool },
     OpenSearchSelected,
     ClearSearch,
+    TogglePalette,
+    PaletteQuery(String),
+    PaletteRun(Option<usize>),
     OpenFile(String),
     /// Open a content-search hit's note and jump the editor cursor to
     /// the hit line (click on a Hit row; Enter delegates here too).
@@ -441,6 +452,75 @@ impl From<GraphEvent> for Message {
     fn from(event: GraphEvent) -> Self {
         Message::Graph(event)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Command palette (Ctrl+P overlay)
+// ---------------------------------------------------------------------------
+
+/// One entry in the command palette. `keywords` ride along as the
+/// switcher `Candidate::path`, so `rank` fuzzy-matches title first,
+/// then keywords, exactly like the note quick switcher matches paths.
+pub struct PaletteCommand {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub keywords: &'static str,
+}
+
+/// Every entry must dispatch to a `Message` that exists in this file
+/// (see `command_message`). `save-now` is the explicit Ctrl+S save
+/// (`SaveNow`: local buffer wins over disk edits), unlike tick autosave.
+pub static COMMANDS: &[PaletteCommand] = &[
+    PaletteCommand { id: "toggle-left", title: "Toggle file sidebar", keywords: "files sidebar left panel" },
+    PaletteCommand { id: "toggle-right", title: "Toggle inspector", keywords: "inspector right panel details" },
+    PaletteCommand { id: "show-editor", title: "Editor mode", keywords: "edit source write markdown" },
+    PaletteCommand { id: "toggle-preview", title: "Toggle preview", keywords: "preview reading render" },
+    PaletteCommand { id: "show-graph", title: "Graph view", keywords: "graph nodes links visualize" },
+    PaletteCommand { id: "create-note", title: "New note", keywords: "create new untitled note" },
+    PaletteCommand { id: "focus-search", title: "Focus search", keywords: "search quick switcher find note" },
+    PaletteCommand { id: "rename-note", title: "Rename note", keywords: "rename current" },
+    PaletteCommand { id: "delete-note", title: "Delete note", keywords: "delete current remove" },
+    PaletteCommand { id: "save-now", title: "Save now", keywords: "save ctrl s" },
+];
+
+fn command_message(id: &str) -> Option<Message> {
+    Some(match id {
+        "toggle-left" => Message::ToggleLeft,
+        "toggle-right" => Message::ToggleRight,
+        "show-editor" => Message::ShowEditor,
+        "toggle-preview" => Message::TogglePreview,
+        "show-graph" => Message::ShowGraph,
+        "create-note" => Message::CreateNote,
+        "focus-search" => Message::FocusSearch,
+        "rename-note" => Message::RenameCurrent,
+        "delete-note" => Message::DeleteCurrent,
+        "save-now" => Message::SaveNow,
+        _ => return None,
+    })
+}
+
+fn palette_candidates() -> Vec<Candidate> {
+    COMMANDS
+        .iter()
+        .map(|c| Candidate {
+            id: c.id.to_string(),
+            title: c.title.to_string(),
+            path: c.keywords.to_string(),
+        })
+        .collect()
+}
+
+fn rebuild_palette_results(app: &mut App) {
+    app.palette_results = rank(&app.palette_query, &palette_candidates());
+    let count = app.palette_results.len();
+    app.command_palette.set_query(app.palette_query.clone(), count);
+}
+
+fn close_palette(app: &mut App) {
+    app.palette_open = false;
+    app.palette_query.clear();
+    app.palette_results.clear();
+    app.command_palette.set_query(String::new(), 0);
 }
 
 pub fn new() -> App {
@@ -544,6 +624,10 @@ pub fn new() -> App {
         replace_query: String::new(),
         palette: PaletteState::new(),
         search_results: Vec::new(),
+        palette_open: false,
+        palette_query: String::new(),
+        command_palette: PaletteState::new(),
+        palette_results: Vec::new(),
         tag_filter: None,
         recent: RecentNotes::new(),
         center: CenterMode::Editor,
@@ -3203,6 +3287,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             Message::ToggleLeft
             | Message::ToggleRight
             | Message::TogglePreview
+            | Message::TogglePalette
+            | Message::PaletteQuery(_)
+            | Message::PaletteRun(_)
             | Message::FocusSearch
             | Message::MoveSearchUp
             | Message::MoveSearchDown => return Task::none(),
@@ -3370,7 +3457,12 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             rebuild_search(app);
         }
         Message::MoveSearchUp => {
-            if arrows_active(app.search_focused, !app.search_query.is_empty()) {
+            // While the command palette is open, arrows drive it instead
+            // (subscription cannot gate on app state; see subscription()).
+            if app.palette_open {
+                let count = app.palette_results.len();
+                app.command_palette.move_up(count);
+            } else if arrows_active(app.search_focused, !app.search_query.is_empty()) {
                 let count = app.search_results.len();
                 app.palette.move_up(count);
             } else {
@@ -3383,7 +3475,10 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::MoveSearchDown => {
-            if arrows_active(app.search_focused, !app.search_query.is_empty()) {
+            if app.palette_open {
+                let count = app.palette_results.len();
+                app.command_palette.move_down(count);
+            } else if arrows_active(app.search_focused, !app.search_query.is_empty()) {
                 let count = app.search_results.len();
                 app.palette.move_down(count);
             } else {
@@ -3464,11 +3559,16 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ClearSearch => {
             // Escape precedence (subscription maps Escape here
             // unconditionally; gating lives in update): shortcuts
-            // overlay (prelude above) > goto bar > replace row > find
-            // bar > zen (only when the quick search is NOT active) >
-            // context menu > search.
+            // overlay (prelude above) > command palette > goto bar >
+            // replace row > find bar > zen (only when the quick
+            // search is NOT active) > context menu > search.
             let search_active = app.search_focused && !app.search_query.is_empty();
-            if app.goto_open {
+            if app.palette_open {
+                // Esc: an open command palette closes first (it is the
+                // topmost overlay below the shortcuts panel); otherwise
+                // the precedence below is unchanged.
+                close_palette(app);
+            } else if app.goto_open {
                 app.goto_open = false;
                 task = iced::widget::operation::focus(EDITOR_ID);
             } else if app.replace_open {
@@ -3491,6 +3591,40 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 // editor so typing continues in the note (A11Y.md R5).
                 task = iced::widget::operation::focus(EDITOR_ID);
             }
+        }
+        Message::TogglePalette => {
+            if app.palette_open {
+                close_palette(app);
+            } else {
+                app.palette_open = true;
+                rebuild_palette_results(app);
+                task = iced::widget::operation::focus(PALETTE_ID);
+            }
+        }
+        Message::PaletteQuery(query) => {
+            if app.palette_open {
+                app.palette_query = query;
+                rebuild_palette_results(app);
+            }
+        }
+        Message::PaletteRun(clicked) => {
+            let picked = clicked.unwrap_or_else(|| app.command_palette.selected());
+            let Some(id) = app
+                .palette_results
+                .get(picked)
+                .map(|scored| scored.item.id.clone())
+            else {
+                close_palette(app);
+                return task;
+            };
+            close_palette(app);
+            // Dispatch depth is 1: every command maps to a leaf handler
+            // (none re-opens the palette), so recursing into update()
+            // reuses those handlers and their returned Tasks verbatim.
+            return match command_message(&id) {
+                Some(command) => update(app, command),
+                None => Task::none(),
+            };
         }
         Message::OpenPreviewLink(target) => {
             // Resolve against the current note (alias/heading/.md stripped,
@@ -4032,6 +4166,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
 }
 
 /// Ctrl+B / Ctrl+Shift+B toggles, Ctrl+E preview, Ctrl+O search focus,
+/// Ctrl+P command palette,
 /// Ctrl+G goto-line, Ctrl+Shift+G graph,
 /// Ctrl+Shift+D open-or-create today's daily note (our binding; Obsidian
 /// leaves its daily-note hotkey unbound by default),
@@ -4079,6 +4214,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                         }
                         if c.eq_ignore_ascii_case("f") && !modifiers.shift() {
                             return Some(Message::ToggleFind);
+                        }
+                        if c.eq_ignore_ascii_case("p") && !modifiers.shift() {
+                            return Some(Message::TogglePalette);
                         }
                         if c.eq_ignore_ascii_case("n") && !modifiers.shift() {
                             return Some(Message::CreateNote);
@@ -4292,10 +4430,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
         base_col = base_col.push(status_bar(app));
     }
     let base = base_col;
-    if app.show_shortcuts {
+    let content: Element<'_, Message> = if app.show_shortcuts {
         stack![base, shortcuts_overlay()].into()
     } else {
         base.into()
+    };
+    if app.palette_open {
+        stack![content, palette_overlay(app)].into()
+    } else {
+        content
     }
 }
 
@@ -4334,6 +4477,70 @@ fn shortcuts_overlay() -> Element<'static, Message> {
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .style(|_| container::Style::default().background(Color::from_rgba8(0, 0, 0, 0.35)))
+        .into()
+}
+
+fn palette_overlay(app: &App) -> Element<'_, Message> {
+    let mut results = column![].spacing(SPACE_4);
+    if app.palette_results.is_empty() {
+        results = results.push(text("No matching commands").size(13).color(TEXT_MUTED));
+    }
+    for (i, scored) in app.palette_results.iter().take(SEARCH_MAX_RESULTS).enumerate() {
+        let selected = i == app.command_palette.selected();
+        let row = row![
+            text(scored.item.title.clone()).size(13).width(Fill),
+            text(scored.item.path.clone()).size(12).color(TEXT_MUTED),
+        ]
+        .spacing(SPACE_12);
+        results = results.push(
+            button(row)
+                .width(Fill)
+                .style(theme::nav_button_style(selected))
+                .padding([SPACE_4, SPACE_8])
+                .on_press(Message::PaletteRun(Some(i))),
+        );
+    }
+
+    let panel = container(
+        column![
+            text_input("Type a command…", &app.palette_query)
+                .id(PALETTE_ID)
+                .on_input(Message::PaletteQuery)
+                .on_submit(Message::PaletteRun(None))
+                .style(theme::search_style)
+                .padding([SPACE_8, SPACE_12])
+                .width(Fill),
+            results,
+        ]
+        .spacing(SPACE_8)
+        .padding(SPACE_12),
+    )
+    .width(620.0)
+    .style(|_| {
+        container::Style::default()
+            .background(Background::Color(SURFACE_FLOATING))
+            .border(Border {
+                color: BORDER,
+                width: 1.0,
+                radius: iced::border::radius(RADIUS_MD),
+            })
+            .shadow(iced::Shadow {
+                color: Color::from_rgba8(0, 0, 0, 0.45),
+                offset: iced::Vector::new(0.0, 12.0),
+                blur_radius: 32.0,
+            })
+    });
+
+    // Dim layer. No click-outside handler: iced 0.14 `container` has no
+    // on_press (verified against docs.rs method list), so closing is
+    // Esc / Ctrl+P / Enter / row-click for now (see PALETTE.md).
+    container(column![panel].padding([80.0, 0.0]).align_x(Alignment::Center))
+        .width(Fill)
+        .height(Fill)
+        .style(|_| {
+            container::Style::default()
+                .background(Background::Color(Color::from_rgba8(0, 0, 0, 0.45)))
+        })
         .into()
 }
 
@@ -7103,6 +7310,64 @@ mod tests {
             replace_all("Foo\r\nfoo", "foo", "x"),
             (2, "x\r\nx".to_string())
         );
+    }
+
+    // -- command palette (consolidated into single mod tests) ---------------
+
+    #[test]
+    fn palette_commands_integrity_all_entries_map() {
+        assert_eq!(COMMANDS.len(), 10);
+        let mut seen = HashSet::new();
+        for command in COMMANDS {
+            assert!(seen.insert(command.id), "duplicate id {}", command.id);
+            assert!(
+                command_message(command.id).is_some(),
+                "command {} must map to a message",
+                command.id
+            );
+        }
+    }
+
+    #[test]
+    fn palette_command_message_mapping_specific() {
+        assert!(matches!(command_message("toggle-left"), Some(Message::ToggleLeft)));
+        assert!(matches!(command_message("toggle-right"), Some(Message::ToggleRight)));
+        assert!(matches!(command_message("show-editor"), Some(Message::ShowEditor)));
+        assert!(matches!(command_message("toggle-preview"), Some(Message::TogglePreview)));
+        assert!(matches!(command_message("show-graph"), Some(Message::ShowGraph)));
+        assert!(matches!(command_message("create-note"), Some(Message::CreateNote)));
+        assert!(matches!(command_message("focus-search"), Some(Message::FocusSearch)));
+        assert!(matches!(command_message("rename-note"), Some(Message::RenameCurrent)));
+        assert!(matches!(command_message("delete-note"), Some(Message::DeleteCurrent)));
+        assert!(matches!(command_message("save-now"), Some(Message::SaveNow)));
+    }
+
+    #[test]
+    fn palette_command_message_unknown_id_none() {
+        assert!(command_message("").is_none());
+        assert!(command_message("nope").is_none());
+        // `save-now` is a real entry (see the mapping test); near-miss
+        // ids still miss (matching is by exact id).
+        assert!(command_message("save").is_none());
+    }
+
+    #[test]
+    fn palette_rank_integration() {
+        let candidates = palette_candidates();
+        assert_eq!(candidates.len(), COMMANDS.len());
+        // Empty query: input order, all commands, score 0 (rank contract).
+        let all = rank("", &candidates);
+        assert_eq!(all.len(), COMMANDS.len());
+        assert!(all.iter().all(|s| s.score == 0));
+        assert_eq!(all[0].item.id, "toggle-left");
+        // Title match ranks first.
+        let graph = rank("graph", &candidates);
+        assert_eq!(graph[0].item.id, "show-graph");
+        // Keyword-only match (path slot) is found via the keywords.
+        let kw = rank("untitled", &candidates);
+        assert_eq!(kw.len(), 1);
+        assert_eq!(kw[0].item.id, "create-note");
+        assert!(rank("zzzzqq", &candidates).is_empty());
     }
 }
 
