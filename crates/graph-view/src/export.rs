@@ -265,13 +265,15 @@ fn pick_sans_family(db: &fontdb::Database) -> Option<String> {
         let families = [fontdb::Family::Name(name), fontdb::Family::SansSerif];
         let query = fontdb::Query {
             families: &families,
-            weight: fontdb::Weight::Normal,
+            weight: fontdb::Weight::NORMAL,
             stretch: fontdb::Stretch::Normal,
             style: fontdb::Style::Normal,
         };
         if let Some(id) = db.query(&query) {
             if let Some(face) = db.face(id) {
-                return Some(face.family.clone());
+                if let Some((family, _lang)) = face.families.first() {
+                    return Some(family.clone());
+                }
             }
         }
     }
