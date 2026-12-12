@@ -648,7 +648,10 @@ mod tests {
         // Probe must not panic on whatever loaded; when it finds a
         // family, that family must exist in the db.
         if let Some(family) = pick_sans_family(&a) {
-            assert!(a.faces().any(|f| f.family == family));
+            assert!(a.faces().any(|f| f
+                .families
+                .iter()
+                .any(|(name, _lang)| name.as_str() == family.as_str())));
         }
     }
 
