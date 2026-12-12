@@ -6445,13 +6445,15 @@ fn calendar_view(app: &App) -> Element<'_, Message> {
 }
 
 /// Sidebar TAGS section: every tag (alphabetical, per `all_tags`) with
-/// its note count. Rows mirror the right-inspector Tags construction
-/// exactly — `ghost_button("{tag} ({count})", OpenTag(tag))` at Fill
-/// width, with the same bare-tag payload (no `#`) so clicks land in the
-/// existing exact-ID `tag_filter` dropdown flow. Long tag names may
-/// overflow the 240px sidebar (iced text in a button does not ellipsize
-/// here; same accepted behaviour as the inspector rows). The caller
-/// hides this section entirely when the vault has no tags.
+/// its note count. Row labels mirror the right-inspector Tags rows
+/// exactly — `format_tag_row` ("{tag} ({count})", bare tag, no `#`) so
+/// clicks land in the existing exact-ID `tag_filter` dropdown flow via
+/// the same `OpenTag(tag)` payload. Presentation differs from the
+/// inspector only in layout: one line per row, hard-clipped at the row
+/// edge with the tree-row pattern (`Wrapping::None` + `clip(true)`; no
+/// manual char-level cut, no counter split/pinning — the count stays
+/// inline in the same string). The caller hides this section entirely
+/// when the vault has no tags.
 fn tags_sidebar_view(app: &App) -> Element<'_, Message> {
     let (visible, hidden) = take_tag_rows(&app.all_tags_list, app.tags_expanded);
     let total = app.all_tags_list.len();
@@ -6459,13 +6461,23 @@ fn tags_sidebar_view(app: &App) -> Element<'_, Message> {
         .spacing(SPACE_4)
         .padding([SPACE_8, SPACE_12]);
     for (tag, count) in visible {
+        // Same construction as `ghost_button` (nav style, compact
+        // [SPACE_4, SPACE_8] padding kept for up-to-200-row lists),
+        // plus the tree rows' one-line hard clip. Section rhythm is
+        // unchanged: column spacing/padding above already match the
+        // files/calendar sections in the same scroll column.
         col = col.push(
-            ghost_button(
-                format_tag_row(tag, *count),
-                false,
-                Some(Message::OpenTag(tag.clone())),
+            button(
+                ui_text(format_tag_row(tag, *count))
+                    .size(13)
+                    .width(Fill)
+                    .wrapping(Wrapping::None),
             )
-            .width(Fill),
+            .width(Fill)
+            .clip(true)
+            .style(theme::nav_button_style(false))
+            .padding([SPACE_4, SPACE_8])
+            .on_press(Message::OpenTag(tag.clone())),
         );
     }
     if app.tags_expanded && hidden > 0 {
