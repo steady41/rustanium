@@ -28,6 +28,7 @@ use iced::keyboard::{
     Key,
 };
 use iced::widget::{button, column, container, mouse_area, pane_grid, row, scrollable, stack, svg, text, text_editor, text_input};
+use iced::widget::text::Wrapping;
 use iced::{Alignment, Background, Border, Color, Element, Fill, Point, Shrink, Size, Subscription, Task, Theme};
 use markdown_index::{find_unlinked_mentions, parse_note, HeadingInfo, Index, NoteId, ParsedNote, VaultStats};
 use switcher::{rank, search_contents, Candidate, PaletteState, RecentNotes, ScoredCandidate, SearchHit};
@@ -6251,6 +6252,10 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                 };
                 // Indent string unchanged; the "v"/">" characters are
                 // replaced by the chevron icon.
+                // One-line labels (audit L2): iced 0.14 Text has no
+                // ellipsis mode, but Wrapping::None + clip(true) below
+                // keeps long names on a single line, clipped at the
+                // row edge -- no manual char-level cut of the string.
                 let label = format!("{}{}", "  ".repeat(depth), file_label(&path));
                 let selected =
                     app.tree_selected.as_ref() == Some(&RowId::Folder(path.clone()));
@@ -6259,12 +6264,13 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                         row![
                             icon(chevron, TEXT_MUTED),
                             icon(ICON_FOLDER, TEXT_MUTED),
-                            ui_text(label).size(13).width(Fill),
+                            ui_text(label).size(13).width(Fill).wrapping(Wrapping::None),
                         ]
                         .align_y(Alignment::Center)
                         .spacing(SPACE_4),
                     )
                     .width(Fill)
+                    .clip(true)
                     .style(theme::nav_button_style(selected))
                     .padding([SPACE_8, SPACE_8])
                     .on_press(Message::ToggleFolder(path)),
@@ -6295,12 +6301,13 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                         row![
                             bar,
                             icon(ICON_FILE_TEXT, tint),
-                            ui_text(label).size(13).color(tint).width(Fill),
+                            ui_text(label).size(13).color(tint).width(Fill).wrapping(Wrapping::None),
                         ]
                         .align_y(Alignment::Center)
                         .spacing(SPACE_4),
                     )
                     .width(Fill)
+                    .clip(true)
                     .style(theme::nav_button_style(false))
                     .padding([SPACE_8, SPACE_8])
                     .on_press(Message::OpenTreeFile(id)),
