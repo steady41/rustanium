@@ -2081,7 +2081,7 @@ mod tests {
         );
         idx.register(&"b/note.md".to_string());
         assert_eq!(idx.resolve(&from, "note"), None);
-        idx.remove(&"b/note.md");
+        idx.remove(&"b/note.md".to_string());
         assert_eq!(idx.resolve(&from, "note"), Some("a/note.md".to_string()));
     }
 
@@ -2103,7 +2103,7 @@ mod tests {
                 ("two".to_string(), vec!["b.md".to_string()]),
             ]
         );
-        idx.remove(&"a.md");
+        idx.remove(&"a.md".to_string());
         assert_eq!(
             idx.all_tags(),
             vec![("two".to_string(), vec!["b.md".to_string()])]
