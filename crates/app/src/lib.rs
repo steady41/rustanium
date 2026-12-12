@@ -4030,7 +4030,7 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                     // input focused may also publish FindNext — verify
                     // in QA; if both fire, drop `on_submit` and handle
                     // plain Enter here instead (one-line change).
-                    if *named == Named::Enter && modifiers.shift() {
+                    if named == Named::Enter && modifiers.shift() {
                         return Some(Message::FindPrev);
                     }
                     return match named {
