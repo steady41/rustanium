@@ -3,7 +3,7 @@
 
 use iced::border;
 use iced::theme::Palette;
-use iced::widget::{button, container, text_editor, text_input};
+use iced::widget::{button, container, scrollable, text_editor, text_input};
 use iced::{Background, Border, Color, Font, Shadow, Theme, Vector};
 
 // Spacing scale (logical px).
@@ -231,5 +231,38 @@ pub fn editor_style(theme: &Theme, status: text_editor::Status) -> text_editor::
         placeholder: iced_default.placeholder,
         value: iced_default.value,
         selection: ACCENT_SOFT,
+    }
+}
+
+/// Scrollbar style: transparent track (`background: None`) and a quiet
+/// `SURFACE_FLOATING` thumb with a `BORDER` hairline + SM radius (same
+/// surface combo as `code_surface_style`). The iced default paints the
+/// rail/thumb from the palette (`background.weak`/`background.strongest`)
+/// and brightens the thumb to `primary` on hover/drag — the thick
+/// grey-violet strip at the tree's right edge in UI_SCREENSHOT_AUDIT §5
+/// G1. Status is deliberately ignored beyond the spread below: the thumb
+/// never flashes accent, and its width still comes from the widget's
+/// default `Scrollbar` (width is a `Direction` property, not part of
+/// `scrollable::Style`), keeping hit area and layout unchanged.
+/// Container/gap/auto-scroll stay at the iced defaults via the spread,
+/// mirroring `editor_style`.
+/// Usage: `scrollable(..).style(scrollbar_style)`.
+pub fn scrollbar_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let rail = scrollable::Rail {
+        background: None,
+        border: Border::default(),
+        scroller: scrollable::Scroller {
+            background: Background::Color(SURFACE_FLOATING),
+            border: Border {
+                color: BORDER,
+                width: 1.0,
+                radius: border::radius(RADIUS_SM),
+            },
+        },
+    };
+    scrollable::Style {
+        vertical_rail: rail,
+        horizontal_rail: rail,
+        ..scrollable::default(theme, status)
     }
 }

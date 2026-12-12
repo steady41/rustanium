@@ -6733,7 +6733,11 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
             .spacing(SPACE_8)
             .padding([SPACE_8, SPACE_12]),
         )
-        .push(scrollable(scroll_col).height(Fill));
+        .push(
+            scrollable(scroll_col)
+                .height(Fill)
+                .style(theme::scrollbar_style),
+        );
     parts = parts.push(
             row![
                 icon_ghost_button(
@@ -6863,7 +6867,7 @@ fn home_dashboard(app: &App) -> Element<'_, Message> {
     col = col.push(actions);
 
     container(
-        container(scrollable(col).height(Fill))
+        container(scrollable(col).height(Fill).style(theme::scrollbar_style))
             .padding(SPACE_24)
             .width(Fill)
             .max_width(TEXT_COLUMN_MAX_WIDTH)
@@ -7004,7 +7008,8 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                                 &app.preview_blocks,
                                 Message::OpenPreviewLink,
                             ))
-                            .height(Fill),
+                            .height(Fill)
+                            .style(theme::scrollbar_style),
                         )
                         .padding(SPACE_24)
                         .width(Fill)
@@ -7654,7 +7659,9 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
         }
         body_col = body_col.push(Element::from(snap_col));
     }
-    let body = scrollable(body_col).height(Fill);
+    let body = scrollable(body_col)
+        .height(Fill)
+        .style(theme::scrollbar_style);
 
     container(body)
         .width(RIGHT_WIDTH)
