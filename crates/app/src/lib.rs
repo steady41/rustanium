@@ -768,6 +768,323 @@ fn lexical_absolute(p: &Path) -> PathBuf {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Single-instance guard
+//
+// Lock file `rustanium.lock` in the same state dir as `session.txt`
+// (see `single_instance_lock_path`), acquired in `main` after logging
+// init and before the GUI starts, so a second instance exits before
+// touching session/vault/reindex (all inside `new()`). The file is
+// created with `create_new` (atomic) and holds `pid=` / `started=` /
+// `vault=` lines. A pre-existing lock is contended only while its pid
+// is alive and younger than 7 days (pid-reuse escape); otherwise it is
+// reclaimed (remove + one `create_new` retry). The guard's `Drop`
+// removes the file only if it still parses to our own pid. All I/O
+// errors fail open (`Bypassed`): an unwritable state dir must not brick
+// the app, mirroring best-effort session writes above. Std-only: the
+// only FFI is the per-OS liveness probe in `pid_alive`.
+// ---------------------------------------------------------------------------
+
+/// Escape hatch: `RUSTANIUM_ALLOW_MULTI_INSTANCE=1` skips the guard.
+const MULTI_INSTANCE_ENV: &str = "RUSTANIUM_ALLOW_MULTI_INSTANCE";
+
+/// A lock older than this (by mtime) is reclaimed even if its pid looks
+/// alive — the pid-reuse escape. Tradeoff: a genuine instance running
+/// for >7 days can have its lock stolen; accepted (see SINGLE_INSTANCE.md).
+const LOCK_STALE_AFTER_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Lock file location: same directory as `session.txt` on every OS via
+/// the existing `session_path` — zero new path logic.
+fn single_instance_lock_path() -> PathBuf {
+    session_path().with_file_name("rustanium.lock")
+}
+
+/// Pure env-hatch check: only the exact (trimmed) value `"1"` allows
+/// multiple instances.
+fn multi_instance_allowed(value: Option<&str>) -> bool {
+    matches!(value, Some(v) if v.trim() == "1")
+}
+
+/// First parseable `pid=` line wins; corrupt lines are skipped
+/// (tolerant parse, mirroring `parse_session`). Non-positive pids are
+/// treated as unparseable so the lock is reclaimed.
+fn parse_lock_pid(text: &str) -> Option<i32> {
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some(v) = line.strip_prefix("pid=") {
+            if let Ok(pid) = v.trim().parse::<i32>() {
+                if pid > 0 {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockDecision {
+    Fresh,
+    Contended,
+    Reclaim,
+}
+
+/// Pure contention decision. The `exists` flag resolves the ambiguity
+/// between "no file" and "unparseable file" (both otherwise `None` pid).
+fn lock_decision(exists: bool, pid: Option<i32>, alive: bool, age_secs: u64) -> LockDecision {
+    if !exists {
+        return LockDecision::Fresh;
+    }
+    match pid {
+        None => LockDecision::Reclaim,
+        Some(_) if !alive => LockDecision::Reclaim,
+        Some(_) if age_secs > LOCK_STALE_AFTER_SECS => LockDecision::Reclaim,
+        Some(_) => LockDecision::Contended,
+    }
+}
+
+/// Held single-instance lock. Removing it on `Drop` is best-effort and
+/// only happens when the file still names our own pid, so a successor's
+/// lock (after a crash-reclaim race) is never deleted by a late drop.
+#[derive(Debug)]
+pub struct SingleInstanceGuard {
+    path: PathBuf,
+    pid: i32,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if let Ok(text) = std::fs::read_to_string(&self.path) {
+            if parse_lock_pid(&text) == Some(self.pid) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// Outcome of [`acquire_single_instance`]. `Bypassed` covers both the
+/// env hatch and fail-open lock I/O errors (the log line distinguishes
+/// the two); `main` must keep a `Held` guard alive for the whole run.
+#[derive(Debug)]
+pub enum AcquireOutcome {
+    Held(SingleInstanceGuard),
+    Bypassed,
+    Contended { pid: Option<i32> },
+}
+
+/// Liveness probe (std-only FFI, `cfg`-gated):
+/// Linux `/proc/<pid>` exists; other Unix `kill(pid, 0)` (success or
+/// EPERM = alive); Windows `OpenProcess` (null + `ERROR_INVALID_PARAMETER`
+/// = dead, any other null = conservatively alive so a live instance is
+/// never falsely reclaimed).
+#[allow(unreachable_code)]
+fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return Path::new(&format!("/proc/{pid}")).exists();
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: signal 0 only probes existence/permission; no effect
+        // on the target process.
+        let rc = unsafe { kill(pid, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // EPERM (errno 1): process exists but is owned by another user.
+        return std::io::Error::last_os_error().raw_os_error() == Some(1);
+    }
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn OpenProcess(
+                desired_access: u32,
+                inherit_handle: i32,
+                pid: u32,
+            ) -> *mut std::ffi::c_void;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+            fn GetLastError() -> u32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+        // SAFETY: plain Win32 queries; the handle is closed when obtained.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid as u32,
+            )
+        };
+        if !handle.is_null() {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return true;
+        }
+        // Null + ERROR_INVALID_PARAMETER = no such process (dead); any
+        // other failure (e.g. access denied) is conservatively alive.
+        return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        return false;
+    }
+    false
+}
+
+fn create_lock_file(lock_path: &Path, pid: i32) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let started = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Vault is not yet resolved this early (resolution happens inside
+    // `new()`); record only the explicit arg/env tail, or `-`.
+    let vault = explicit_vault_path()
+        .map(|p| clean_session_value(&path_tail(&p)))
+        .unwrap_or_else(|| "-".to_string());
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(lock_path)?;
+    writeln!(file, "pid={pid}")?;
+    writeln!(file, "started={started}")?;
+    writeln!(file, "vault={vault}")?;
+    Ok(())
+}
+
+/// One `create_new` attempt on a path expected to be free. An
+/// `AlreadyExists` race loss is re-read and reported as `Contended`.
+fn attempt_fresh_lock(lock_path: &Path, pid: i32) -> AcquireOutcome {
+    match create_lock_file(lock_path, pid) {
+        Ok(()) => {
+            logging::log_line(&format!("single-instance lock acquired pid={pid}"));
+            AcquireOutcome::Held(SingleInstanceGuard {
+                path: lock_path.to_path_buf(),
+                pid,
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = std::fs::read_to_string(lock_path)
+                .ok()
+                .and_then(|t| parse_lock_pid(&t));
+            logging::log_line(&format!(
+                "single-instance already running pid={existing:?}"
+            ));
+            AcquireOutcome::Contended { pid: existing }
+        }
+        Err(e) => {
+            logging::log_line(&format!(
+                "single-instance lock failed, failing open: {e}"
+            ));
+            AcquireOutcome::Bypassed
+        }
+    }
+}
+
+fn acquire_at_with(dir: &Path, alive: impl Fn(i32) -> bool) -> AcquireOutcome {
+    let lock_path = dir.join("rustanium.lock");
+    let pid = std::process::id() as i32;
+    if let Some(parent) = lock_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            logging::log_line(&format!(
+                "single-instance lock dir failed, failing open: {e}"
+            ));
+            return AcquireOutcome::Bypassed;
+        }
+    }
+    // Fast path: `create_new` is the atomic gate.
+    match create_lock_file(&lock_path, pid) {
+        Ok(()) => {
+            logging::log_line(&format!("single-instance lock acquired pid={pid}"));
+            return AcquireOutcome::Held(SingleInstanceGuard {
+                path: lock_path,
+                pid,
+            });
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            logging::log_line(&format!(
+                "single-instance lock failed, failing open: {e}"
+            ));
+            return AcquireOutcome::Bypassed;
+        }
+    }
+    // A lock already exists: decide from its contents + mtime age.
+    // A file that vanished between the two steps is `Fresh`; a file
+    // that exists but cannot be read is treated as unparseable
+    // (claim-reclaim below will fail safe to `Contended` via
+    // `attempt_fresh_lock` if the remove does not go through).
+    let (exists, existing_pid) = match std::fs::read_to_string(&lock_path) {
+        Ok(text) => (true, parse_lock_pid(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, None),
+        Err(_) => (true, None),
+    };
+    // Mtime unreadable => age 0 (conservative: never stale by age alone).
+    let age_secs = std::fs::metadata(&lock_path)
+        .and_then(|m| m.modified())
+        .map(|t| {
+            SystemTime::now()
+                .duration_since(t)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let is_alive = existing_pid.map(|p| alive(p)).unwrap_or(false);
+    match lock_decision(exists, existing_pid, is_alive, age_secs) {
+        LockDecision::Fresh => attempt_fresh_lock(&lock_path, pid),
+        LockDecision::Contended => {
+            logging::log_line(&format!(
+                "single-instance already running pid={existing_pid:?}"
+            ));
+            AcquireOutcome::Contended {
+                pid: existing_pid,
+            }
+        }
+        LockDecision::Reclaim => {
+            logging::log_line(&format!(
+                "single-instance reclaiming stale lock pid={existing_pid:?} age_secs={age_secs}"
+            ));
+            // TOCTOU between two simultaneous reclaimers is accepted:
+            // exactly one `create_new` retry wins, the loser re-reads
+            // and reports `Contended` (see SINGLE_INSTANCE.md).
+            let _ = std::fs::remove_file(&lock_path);
+            attempt_fresh_lock(&lock_path, pid)
+        }
+    }
+}
+
+/// Acquire the lock in `dir` using the real per-OS liveness probe.
+fn acquire_at(dir: &Path) -> AcquireOutcome {
+    acquire_at_with(dir, pid_alive)
+}
+
+/// Acquire the single-instance lock for this process. Call once from
+/// `main` after `logging::init()` and before starting the GUI; keep the
+/// returned guard alive for the whole run (`Drop` releases the lock).
+/// Fails open (`Bypassed`) on env hatch or lock I/O errors.
+pub fn acquire_single_instance() -> AcquireOutcome {
+    let hatch = env::var(MULTI_INSTANCE_ENV).ok();
+    if multi_instance_allowed(hatch.as_deref()) {
+        logging::log_line(&format!(
+            "single-instance bypassed ({MULTI_INSTANCE_ENV}=1)"
+        ));
+        return AcquireOutcome::Bypassed;
+    }
+    let lock_path = single_instance_lock_path();
+    let dir = lock_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    acquire_at(&dir)
+}
+
 /// Whether the session vault path and the resolved vault path denote the
 /// same directory: canonicalize both (resolves symlinks/`..`), falling
 /// back to [`lexical_absolute`] when canonicalize fails. A missing
@@ -5978,4 +6295,177 @@ mod focus_tests {
         assert!(!flag);
     }
 
+}
+
+#[cfg(test)]
+mod single_instance_tests {
+    use super::*;
+
+    fn own_pid() -> i32 {
+        std::process::id() as i32
+    }
+
+    fn temp_lock_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rustanium-si-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp lock dir");
+        dir
+    }
+
+    fn held_guard(outcome: AcquireOutcome) -> SingleInstanceGuard {
+        match outcome {
+            AcquireOutcome::Held(guard) => guard,
+            other => panic!("expected Held, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_lock_pid_valid_garbage_empty() {
+        assert_eq!(parse_lock_pid("pid=1234\nstarted=1\nvault=x\n"), Some(1234));
+        assert_eq!(parse_lock_pid("started=1\npid=42\n"), Some(42));
+        assert_eq!(parse_lock_pid("pid=7\r\n"), Some(7));
+        assert_eq!(parse_lock_pid("pid= 99 \n"), Some(99));
+        assert_eq!(parse_lock_pid("pid=abc\n"), None);
+        assert_eq!(parse_lock_pid("garbage\n"), None);
+        assert_eq!(parse_lock_pid(""), None);
+        assert_eq!(parse_lock_pid("pid=-5\n"), None);
+        assert_eq!(parse_lock_pid("pid=0\n"), None);
+        // Corrupt pid line is skipped; a later parseable one wins.
+        assert_eq!(parse_lock_pid("pid=abc\npid=5\n"), Some(5));
+    }
+
+    #[test]
+    fn lock_decision_table() {
+        // No file -> Fresh, regardless of the other inputs.
+        assert_eq!(lock_decision(false, None, false, 0), LockDecision::Fresh);
+        assert_eq!(
+            lock_decision(false, Some(1), true, 999_999),
+            LockDecision::Fresh
+        );
+        // Alive + young -> Contended (boundary: exactly 7d still contended).
+        assert_eq!(
+            lock_decision(true, Some(1), true, 0),
+            LockDecision::Contended
+        );
+        assert_eq!(
+            lock_decision(true, Some(1), true, LOCK_STALE_AFTER_SECS),
+            LockDecision::Contended
+        );
+        // Dead pid -> Reclaim.
+        assert_eq!(
+            lock_decision(true, Some(1), false, 0),
+            LockDecision::Reclaim
+        );
+        // Unparseable existing lock -> Reclaim.
+        assert_eq!(
+            lock_decision(true, None, true, 0),
+            LockDecision::Reclaim
+        );
+        assert_eq!(
+            lock_decision(true, None, false, 0),
+            LockDecision::Reclaim
+        );
+        // Alive but older than 7 days -> Reclaim (pid-reuse escape).
+        assert_eq!(
+            lock_decision(true, Some(1), true, LOCK_STALE_AFTER_SECS + 1),
+            LockDecision::Reclaim
+        );
+    }
+
+    #[test]
+    fn multi_instance_allowed_only_exact_one() {
+        assert!(multi_instance_allowed(Some("1")));
+        assert!(multi_instance_allowed(Some(" 1 ")));
+        assert!(!multi_instance_allowed(Some("0")));
+        assert!(!multi_instance_allowed(Some("")));
+        assert!(!multi_instance_allowed(Some("true")));
+        assert!(!multi_instance_allowed(Some("10")));
+        assert!(!multi_instance_allowed(None));
+    }
+
+    #[test]
+    fn first_acquire_holds_and_writes_lock_lines() {
+        let dir = temp_lock_dir("first");
+        let guard = held_guard(acquire_at_with(&dir, |_| true));
+        let lock = dir.join("rustanium.lock");
+        let text = std::fs::read_to_string(&lock).expect("lock file readable");
+        assert_eq!(parse_lock_pid(&text), Some(own_pid()));
+        assert!(text.lines().any(|l| l.starts_with("started=")));
+        assert!(text.lines().any(|l| l.starts_with("vault=")));
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_acquire_with_alive_pid_is_contended() {
+        let dir = temp_lock_dir("contended");
+        let guard = held_guard(acquire_at_with(&dir, |_| true));
+        match acquire_at_with(&dir, |_| true) {
+            AcquireOutcome::Contended { pid } => {
+                assert_eq!(pid, Some(own_pid()));
+            }
+            other => panic!("expected Contended, got {other:?}"),
+        }
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dead_pid_lock_is_reclaimed_and_now_holds_own_pid() {
+        let dir = temp_lock_dir("dead-reclaim");
+        let lock = dir.join("rustanium.lock");
+        std::fs::write(&lock, "pid=424242\nstarted=1\nvault=old\n").expect("write stale lock");
+        let guard = held_guard(acquire_at_with(&dir, |_| false));
+        let text = std::fs::read_to_string(&lock).expect("lock file readable");
+        assert_eq!(parse_lock_pid(&text), Some(own_pid()));
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unparseable_lock_is_reclaimed() {
+        let dir = temp_lock_dir("unparseable-reclaim");
+        let lock = dir.join("rustanium.lock");
+        std::fs::write(&lock, "garbage\n").expect("write garbage lock");
+        // Alive closure is irrelevant: there is no pid to probe.
+        let guard = held_guard(acquire_at_with(&dir, |_| true));
+        let text = std::fs::read_to_string(&lock).expect("lock file readable");
+        assert_eq!(parse_lock_pid(&text), Some(own_pid()));
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_removes_own_lock() {
+        let dir = temp_lock_dir("drop-own");
+        let lock = dir.join("rustanium.lock");
+        let guard = held_guard(acquire_at_with(&dir, |_| true));
+        assert!(lock.exists());
+        drop(guard);
+        assert!(!lock.exists(), "Drop must remove own lock");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_does_not_remove_successors_lock() {
+        let dir = temp_lock_dir("drop-successor");
+        let lock = dir.join("rustanium.lock");
+        let guard = held_guard(acquire_at_with(&dir, |_| true));
+        // Simulate a successor reclaiming after our crash: the file now
+        // names a different pid, so our late Drop must leave it alone.
+        std::fs::write(&lock, "pid=424242\nstarted=2\nvault=new\n")
+            .expect("overwrite lock as successor");
+        drop(guard);
+        assert!(lock.exists(), "successor lock must survive our Drop");
+        let text = std::fs::read_to_string(&lock).expect("lock file readable");
+        assert_eq!(parse_lock_pid(&text), Some(424242));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
