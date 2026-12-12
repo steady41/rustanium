@@ -8600,6 +8600,64 @@ mod tests {
         assert_eq!(orphan_more_label(1, 0), Some("+1 more".to_string()));
     }
 
+    // -- vault_stats: app-side composition (Index -> cached VaultStats ->
+    // panel helpers). Core Index::stats semantics are pinned in
+    // markdown-index; the tests above use hand-built VaultStats. These
+    // pin the data the inspector/home actually render (.take(5) lists,
+    // orphan "+N more") derived from a real index.
+
+    #[test]
+    fn vault_stats_cached_from_index_headline_and_lists() {
+        // fixture_index: A links [[B]] (resolved) + [[Missing]], B links
+        // [[Missing]]/[[Ghost]], C links [[A]] (resolved); no tags.
+        let stats = fixture_index().stats();
+        assert_eq!(
+            stats_headline(&stats),
+            "Notes 3 · Links 2 · Unresolved 3 · Tags 0"
+        );
+        // A and B each have one backlink; tie breaks by id ascending.
+        assert_eq!(
+            stats.most_linked,
+            vec![("A.md".to_string(), 1), ("B.md".to_string(), 1)]
+        );
+        assert!(stats.most_tagged.is_empty());
+        assert!(stats.orphan_notes.is_empty());
+    }
+
+    #[test]
+    fn vault_stats_orphans_drive_more_label() {
+        let mut index = Index::default();
+        index.upsert(&"a.md".to_string(), &parse_note("[[b]] #t1"));
+        index.upsert(&"b.md".to_string(), &parse_note("#t1"));
+        for id in ["o1.md", "o2.md", "o3.md", "o4.md"] {
+            index.upsert(&id.to_string(), &parse_note(""));
+        }
+        let stats = index.stats();
+        assert_eq!(
+            stats_headline(&stats),
+            "Notes 6 · Links 1 · Unresolved 0 · Tags 1"
+        );
+        assert_eq!(stats.most_linked, vec![("b.md".to_string(), 1)]);
+        assert_eq!(stats.most_tagged, vec![("t1".to_string(), 2)]);
+        // Only o1..o4 have no resolved edges in either direction.
+        assert_eq!(
+            stats.orphan_notes,
+            vec![
+                "o1.md".to_string(),
+                "o2.md".to_string(),
+                "o3.md".to_string(),
+                "o4.md".to_string()
+            ]
+        );
+        // Same shown/+more math as the inspector and home sections.
+        let shown = stats.orphan_notes.len().min(3);
+        assert_eq!(
+            orphan_more_label(stats.orphan_notes.len(), shown),
+            Some("+1 more".to_string())
+        );
+        assert_eq!(stats_stem(&stats.orphan_notes[0]), "o1");
+    }
+
     #[test]
     fn selection_stats_counts_chars_and_words() {
         assert_eq!(selection_stats("hello world"), (11, 2));
