@@ -38,12 +38,11 @@ use vault_core::{Vault, VaultEvent};
 mod graph_adapter;
 pub mod logging;
 
-// Tokens include the reserved light palette, unused until a theme toggle lands.
 #[allow(dead_code)]
 pub mod theme;
 
 use theme::{
-    ACCENT, BORDER, RADIUS_MD, SPACE_12, SPACE_16, SPACE_24, SPACE_4, SPACE_8, SURFACE_CANVAS,
+    ThemeMode, ACCENT, BORDER, RADIUS_MD, SPACE_12, SPACE_16, SPACE_24, SPACE_4, SPACE_8,
     SURFACE_FLOATING, SURFACE_SIDEBAR, TEXT_MUTED, TEXT_PRIMARY,
 };
 
@@ -101,13 +100,18 @@ const UNRESOLVED_DISPLAY_CAP: usize = 20;
 /// sorted by key (integrity-test asserted). Ctrl+N / Ctrl+G are
 /// deliberately absent: not handled yet (A11Y R3 TODO).
 const SHORTCUTS: &[(&str, &str)] = &[
+    ("Ctrl+,", "Toggle settings panel"),
     ("Ctrl+/", "Toggle this shortcuts panel"),
+    ("Ctrl+1-9", "Activate tab by number"),
     ("Ctrl+B", "Toggle file sidebar"),
     ("Ctrl+E", "Switch editor / preview"),
     ("Ctrl+O", "Focus search"),
     ("Ctrl+P", "Toggle command palette"),
     ("Ctrl+S", "Save current note now"),
     ("Ctrl+Shift+B", "Toggle inspector"),
+    ("Ctrl+Shift+Tab", "Previous tab"),
+    ("Ctrl+Tab", "Next tab"),
+    ("Ctrl+W", "Close active tab"),
     ("Esc", "Close palette / clear search (or close this panel)"),
     ("↑", "Previous search result"),
     ("↓", "Next search result"),
@@ -308,6 +312,99 @@ fn effective_scope(requested: GraphScope, has_current: bool) -> GraphScope {
     }
 }
 
+/// Maximum simultaneously open tabs (see `open_note`).
+const MAX_TABS: usize = 12;
+
+/// Per-tab editor state for an inactive tab (tabs stage-2, superset
+/// of the stage-1 `TabStash`): on switch-away the outgoing tab's
+/// per-note fields are parked here (see `park_active_tab`), and on
+/// reactivation they are restored into the live App fields (see
+/// `restore_tab_state`) only when the file on disk still matches
+/// `last_saved_text` — otherwise the parked state is discarded and
+/// the fresh load wins (see `open_note`).
+///
+/// `tab_ids`/`active_tab` remain the tab list and the App fields
+/// below remain the single live (active-tab) buffer; `TabState`
+/// holds every inactive tab's buffer. The map key in `tab_stashes`
+/// always equals `state.id`.
+pub struct TabState {
+    pub id: String,
+    pub content: text_editor::Content,
+    pub dirty: bool,
+    pub last_edit: Option<Instant>,
+    /// Text as last known on disk for this tab's note (set on load
+    /// and on every successful save); the validity key for restore.
+    pub last_saved_text: String,
+    pub external_changed: bool,
+    pub preview_blocks: Vec<PreviewBlock>,
+    /// Parallel to `current_heading_infos` (both parsed fields are
+    /// parked as-is; unifying them is not part of this increment).
+    pub current_headings: Vec<String>,
+    pub current_heading_infos: Vec<HeadingInfo>,
+    pub current_unlinked: Vec<String>,
+    /// Owner id `current_unlinked` was computed for (cache key).
+    pub unlinked_for: Option<String>,
+}
+
+/// Stage-1 name for the parked per-tab state; kept so stage-1 call
+/// sites (map type, rename/delete/poll pruning) read unchanged.
+pub type TabStash = TabState;
+
+impl TabState {
+    /// A clean parked tab carrying an existing buffer (cursor,
+    /// scroll and selection live inside `content`).
+    #[allow(dead_code)] // reached via `from_text` (tests); park uses a struct literal
+    fn new(id: String, content: text_editor::Content, last_saved_text: String) -> Self {
+        Self {
+            id,
+            content,
+            dirty: false,
+            last_edit: None,
+            last_saved_text,
+            external_changed: false,
+            preview_blocks: Vec::new(),
+            current_headings: Vec::new(),
+            current_heading_infos: Vec::new(),
+            current_unlinked: Vec::new(),
+            unlinked_for: None,
+        }
+    }
+
+    /// A clean parked tab freshly loaded from `text` on disk.
+    #[allow(dead_code)] // exercised by tests; fresh-load path uses App fields directly
+    fn from_text(id: String, text: &str) -> Self {
+        Self::new(
+            id,
+            text_editor::Content::with_text(text),
+            text.to_string(),
+        )
+    }
+
+    /// True when disk still holds exactly what this tab last saved
+    /// (or loaded): the parked buffer may be restored. Any external
+    /// edit, rename link-rewrite or concurrent change invalidates it.
+    fn valid_for_disk(&self, disk_text: &str) -> bool {
+        self.last_saved_text == disk_text
+    }
+
+    /// Record a successful save of `saved_text`: clears the dirty
+    /// and external-changed flags and the pending-edit timestamp.
+    #[allow(dead_code)] // for the future Vec<TabState> save path; tested below
+    fn mark_saved(&mut self, saved_text: String) {
+        self.dirty = false;
+        self.external_changed = false;
+        self.last_edit = None;
+        self.last_saved_text = saved_text;
+    }
+
+    /// Retarget this state at a renamed note id. The unlinked cache
+    /// key names the old owner, so it is cleared to force a recompute
+    /// for the new id on activation.
+    fn retarget(&mut self, new_id: String) {
+        self.id = new_id;
+        self.unlinked_for = None;
+    }
+}
 
 /// Application state. Flat by design; later waves add fields here.
 pub struct App {
@@ -407,6 +504,15 @@ pub struct App {
     pub status: String,
     // Editor.
     pub current_id: Option<String>,
+    // Tabs: ordered open-tab ids + active index into it.
+    // `tab_ids[active_tab]` is `current_id` whenever a note is open;
+    // inactive tabs hold only their id here plus their parked
+    // `TabState` (`tab_stashes`, keyed by id, never for the active
+    // tab) — the live editor fields below remain the single
+    // active-tab buffer (stage-2 parks/restores them on switch).
+    pub tab_ids: Vec<String>,
+    pub active_tab: usize,
+    pub tab_stashes: HashMap<String, TabStash>,
     pub content: text_editor::Content,
     pub dirty: bool,
     pub last_edit: Option<Instant>,
@@ -517,6 +623,12 @@ pub struct App {
     pub suppress_next_editor_drag: bool,
     /// Last known window size (window resize events), for clamping.
     pub window_size: Option<Size>,
+    // Settings overlay (Ctrl+, / topbar button).
+    pub show_settings: bool,
+    pub theme_mode: ThemeMode,
+    /// Vault `.md` bytes as of the last storage refresh (settings open
+    /// or Refresh button); `None` until first refresh / no vault.
+    pub storage_bytes: Option<u64>,
 }
 
 /// Raw RGBA pixels fetched from the OS clipboard (see
@@ -585,6 +697,11 @@ pub enum Message {
     CycleBacklinkSort,
     OutgoingFilterChanged(String),
     ToggleTagsExpanded,
+    ActivateTab(usize),
+    CloseTab(usize),
+    CloseActiveTab,
+    NextTab,
+    PrevTab,
     JumpToHeading(usize),
     CreateNote,
     OpenToday,
@@ -635,6 +752,10 @@ pub enum Message {
     ZoomOut,
     ZoomReset,
     ToggleShortcuts,
+    ToggleSettings,
+    CloseSettings,
+    SetThemeMode(ThemeMode),
+    RefreshStorage,
     FlushSave,
     PollVault,
     AutosaveTick,
@@ -804,6 +925,9 @@ pub fn new() -> App {
         trash_entries: Vec::new(),
         status: seed_error.or(vault_error).unwrap_or_default(),
         current_id: None,
+        tab_ids: Vec::new(),
+        active_tab: 0,
+        tab_stashes: HashMap::new(),
         content: text_editor::Content::new(),
         dirty: false,
         last_edit: None,
@@ -856,6 +980,11 @@ pub fn new() -> App {
         graph_drag_idx: None,
         graph_drag_world: (0.0, 0.0),
         graph_pan_last: None,
+        show_settings: false,
+        // Loaded synchronously here so the very first frame (and the
+        // .theme() fn) already use the persisted mode.
+        theme_mode: load_theme_mode(),
+        storage_bytes: None,
     };
 
     reindex(&mut app);
@@ -875,23 +1004,58 @@ pub fn new() -> App {
         let saved_collapsed: HashSet<String> = session.collapsed.iter().cloned().collect();
         app.collapsed = apply_collapsed_restore(&saved_collapsed, &app.files);
     }
-    let session_note = if session_applies {
-        session
-            .note
-            .clone()
-            .filter(|n| app.files.contains(n))
+    // Tabs stage-1 restore, under the SAME session_applies gate as
+    // collapsed/note above (never ungated): wanted ids are the `tab=`
+    // lines when present, else the legacy single `note=`; existence
+    // filtering happens here at restore (not parse), capped at
+    // MAX_TABS. Activation is by identity when the saved active tab
+    // survived (active_tab index into the wanted list, else the
+    // note= mirror), else by clamped index. The app is clean at
+    // startup, so routing through open_note (which then sees the
+    // restored tab_ids and activates in place) is safe — no
+    // save-guard concerns, nothing dirty to lose.
+    let restored_tabs: Vec<String> = if session_applies {
+        let wanted = session_tab_ids(&session);
+        let mut kept = restorable_tabs(&wanted, |id| {
+            app.files.iter().any(|f| f.as_str() == id)
+        });
+        kept.truncate(MAX_TABS);
+        kept
     } else {
-        None
+        Vec::new()
     };
-    let first = session_note.or_else(|| {
-        if app.files.iter().any(|id| id == "Welcome.md") {
-            Some("Welcome.md".to_string())
+    if !restored_tabs.is_empty() {
+        let wanted = session_tab_ids(&session);
+        let active_id = session
+            .active_tab
+            .and_then(|i| wanted.get(i).cloned())
+            .or_else(|| session.note.clone());
+        let active_idx = active_id
+            .and_then(|aid| restored_tabs.iter().position(|t| t == &aid))
+            .or_else(|| clamp_active_tab(session.active_tab, restored_tabs.len()))
+            .unwrap_or(0);
+        app.tab_ids = restored_tabs.clone();
+        let to_open = restored_tabs[active_idx].clone();
+        open_note(&mut app, &to_open);
+    } else {
+        let session_note = if session_applies {
+            session
+                .note
+                .clone()
+                .filter(|n| app.files.contains(n))
         } else {
-            app.files.first().cloned()
+            None
+        };
+        let first = session_note.or_else(|| {
+            if app.files.iter().any(|id| id == "Welcome.md") {
+                Some("Welcome.md".to_string())
+            } else {
+                app.files.first().cloned()
+            }
+        });
+        if let Some(id) = first {
+            open_note(&mut app, &id);
         }
-    });
-    if let Some(id) = first {
-        open_note(&mut app, &id);
     }
     rebuild_search(&mut app);
     // Record the just-restored/opened session (vault + note + collapsed).
@@ -942,12 +1106,16 @@ fn choose_vault(
 //
 // File `session.txt` in the state dir (see `session_path`), line format:
 //   vault=<path>          (at most one meaningful line; last wins)
-//   note=<note id>        (at most one meaningful line; last wins)
+//   note=<note id>        (at most one meaningful line; last wins; the
+//                          active tab id — pre-tabs builds read ONLY this)
+//   tab=<note id>         (repeated, one per open tab, in tab order)
+//   active_tab=<idx>      (0-based index into the tab= lines)
 //   collapsed=<path>      (repeated, one folder per line; deduped on parse)
 // Unknown keys and corrupt lines are ignored. Values have CR/LF stripped
-// on write (paths/note ids cannot contain them in practice). Extension
-// point: when tabs land, add repeated `tab=<note id>` lines the same way;
-// parse/serialize would grow a `tabs` field without changing the format.
+// on write (paths/note ids cannot contain them in practice). Backward
+// compatible both ways: legacy files with only note= parse as a
+// single-tab session, and this build's note= mirror lets older builds
+// reopen the active note (they ignore tab=/active_tab= as unknown).
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -955,6 +1123,10 @@ struct SessionData {
     vault: Option<PathBuf>,
     note: Option<String>,
     collapsed: Vec<String>,
+    /// Open tabs in order (`tab=` lines), de-duplicated on parse.
+    tabs: Vec<String>,
+    /// Index into `tabs` of the active tab, when written.
+    active_tab: Option<usize>,
 }
 
 fn parse_session(text: &str) -> SessionData {
@@ -969,6 +1141,12 @@ fn parse_session(text: &str) -> SessionData {
             if !v.is_empty() {
                 data.note = Some(v.to_string());
             }
+        } else if let Some(v) = line.strip_prefix("tab=") {
+            if !v.is_empty() && !data.tabs.iter().any(|t| t == v) {
+                data.tabs.push(v.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("active_tab=") {
+            data.active_tab = v.trim().parse::<usize>().ok();
         } else if let Some(v) = line.strip_prefix("collapsed=") {
             if !v.is_empty() && !data.collapsed.iter().any(|c| c == v) {
                 data.collapsed.push(v.to_string());
@@ -990,6 +1168,12 @@ fn serialize_session(data: &SessionData) -> String {
     }
     if let Some(n) = &data.note {
         out.push_str(&format!("note={}\n", clean_session_value(n)));
+    }
+    for tab in &data.tabs {
+        out.push_str(&format!("tab={}\n", clean_session_value(tab)));
+    }
+    if let Some(idx) = data.active_tab {
+        out.push_str(&format!("active_tab={idx}\n"));
     }
     // Sorted + deduped so the file content is deterministic even though
     // `collapsed` is a HashSet at rest.
@@ -1037,6 +1221,16 @@ fn session_path() -> PathBuf {
         .join("session.txt")
 }
 
+/// Canonical settings file location: same state dir as `session.txt`
+/// on every OS via the existing `session_path` — zero new path logic
+/// (mirrors `single_instance_lock_path` below). Stage 0: always use
+/// this instead of a second resolver, or settings split across files
+/// on macOS/Windows and get orphaned on unification.
+#[allow(dead_code)]
+fn settings_path() -> PathBuf {
+    session_path().with_file_name("settings.txt")
+}
+
 fn non_empty_env_os(name: &str) -> Option<std::ffi::OsString> {
     env::var_os(name).filter(|v| !v.is_empty())
 }
@@ -1054,10 +1248,16 @@ fn load_session() -> SessionData {
     }
 }
 
-/// Best-effort session write from live app state. No-op when no vault is
-/// open (never overwrite a good session with a failed startup). Errors
-/// are logged, never propagated. Call sites: `new()` tail (covers the
-/// vault-open moment), `open_note` success, `ToggleFolder`. NOTE for the
+/// Best-effort session write from live app state, tabs included: the
+/// `tab=` lines (in tab order) and `active_tab=` index cover full
+/// restore, while `note=` mirrors the active tab id so pre-tabs builds
+/// downgrading to this file still reopen the active note. No-op when no
+/// vault is open (never overwrite a good session with a failed startup).
+/// Errors are logged, never propagated. Call sites: `new()` tail (covers
+/// the vault-open moment), `open_note` success, `ToggleFolder`,
+/// `close_tab` success, `RenameCurrent`/`DeleteCurrent` success
+/// (PollVault prunes are written by the next persist moment, or by the
+/// neighbour `open_note` when the active tab vanished). NOTE for the
 /// vault-picker integration: also call this at the end of the picker's
 /// vault-switch/apply path once the new vault is open+reindexed (the
 /// insertion point is wherever `vault`/`vault_path` are replaced) — that
@@ -1070,6 +1270,8 @@ fn persist_session(app: &App) {
         vault: Some(app.vault_path.clone()),
         note: app.current_id.clone(),
         collapsed: app.collapsed.iter().cloned().collect(),
+        tabs: app.tab_ids.clone(),
+        active_tab: (!app.tab_ids.is_empty()).then_some(app.active_tab),
     };
     let path = session_path();
     let result = (|| -> std::io::Result<()> {
@@ -1081,6 +1283,152 @@ fn persist_session(app: &App) {
     if let Err(e) = result {
         logging::log_line(&format!("session persist failed: {e}"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Settings persistence (Stage 0 foundation — not wired to any UI yet)
+//
+// File `settings.txt` in the state dir (see `settings_path` above),
+// generic `key=value` lines (e.g. `theme=dark`, `accent=teal`,
+// `bind.<action>=<chord>` as those owners land). Integration contract
+// for the settings-chain / accent patches: NEVER write a single key
+// with `fs::write` (that clobbers every other key in the file).
+// Instead: `load_settings()` -> mutate the map -> `save_settings()`
+// (one unified whole-file writer, atomic). Unknown keys survive the
+// load->save roundtrip (they parse into the map like any other key);
+// comments, blank lines and duplicate keys are normalized away on
+// save. Tolerant parse mirroring `parse_session`: lines without `=`,
+// empty keys and empty values are ignored, last value wins, missing /
+// unreadable file -> empty map (callers map absent keys to defaults).
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+type SettingsData = std::collections::BTreeMap<String, String>;
+
+#[allow(dead_code)]
+fn parse_settings(text: &str) -> SettingsData {
+    let mut data = SettingsData::new();
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            let value = value.trim();
+            if !key.is_empty() && !value.is_empty() {
+                data.insert(key.to_string(), value.to_string());
+            }
+        }
+        // Unknown keys are kept (unlike `parse_session`): a key whose
+        // owner has not landed yet must survive another owner's save.
+    }
+    data
+}
+
+#[allow(dead_code)]
+fn serialize_settings(data: &SettingsData) -> String {
+    let mut out = String::new();
+    // BTreeMap iteration is sorted by key, so output is deterministic.
+    for (key, value) in data {
+        let key = clean_session_value(key).trim().to_string();
+        let value = clean_session_value(value).trim().to_string();
+        // Empty key/value carry no meaning on parse; an '=' in the key
+        // would forge extra pairs on re-parse. Skip such entries.
+        if key.is_empty() || value.is_empty() || key.contains('=') {
+            continue;
+        }
+        out.push_str(&format!("{key}={value}\n"));
+    }
+    out
+}
+
+/// Missing / unreadable / invalid-UTF-8 file -> empty map.
+#[allow(dead_code)]
+fn read_settings_from(path: &Path) -> SettingsData {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_settings(&text),
+        Err(_) => SettingsData::new(),
+    }
+}
+
+#[allow(dead_code)]
+fn load_settings() -> SettingsData {
+    read_settings_from(&settings_path())
+}
+
+/// Unified whole-file settings write. Returns `Err` for the caller to
+/// surface (chain/accent handlers show it in the status bar), unlike
+/// `persist_session` which only logs.
+#[allow(dead_code)]
+fn write_settings_to(path: &Path, data: &SettingsData) -> std::io::Result<()> {
+    write_atomically(path, &serialize_settings(data))
+}
+
+#[allow(dead_code)]
+fn save_settings(data: &SettingsData) -> std::io::Result<()> {
+    write_settings_to(&settings_path(), data)
+}
+
+static SETTINGS_TMP_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically replace `path` with `contents`: write a create-new temp
+/// file in the same directory (unique pid+counter name), `sync_all`,
+/// then rename over the target — mirroring `vault_core::Vault::save`.
+/// Parent dirs are created. The temp file is removed on any error, so
+/// a failed write never leaves a torn file behind nor touches the
+/// previous one.
+#[allow(dead_code)]
+fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+        })?
+        .to_string_lossy()
+        .into_owned();
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        std::fs::create_dir_all(parent)?;
+    }
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+
+    for _ in 0..16 {
+        let counter =
+            SETTINGS_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            "{file_name}.settings-tmp-{}-{counter}",
+            std::process::id()
+        ));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let result = file
+            .write_all(contents.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if result.is_ok() {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return result;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temp file name",
+    ))
 }
 
 /// Absolute, lexically normalized form of `p` (no filesystem access):
@@ -1475,6 +1823,40 @@ fn apply_collapsed_restore(saved: &HashSet<String>, scan_ids: &[NoteId]) -> Hash
         .collect()
 }
 
+/// Tab ids to restore, before existence filtering: the `tab=` lines when
+/// present, else the legacy single `note=` (pre-tabs session files).
+fn session_tab_ids(data: &SessionData) -> Vec<String> {
+    if !data.tabs.is_empty() {
+        data.tabs.clone()
+    } else {
+        data.note.iter().cloned().collect()
+    }
+}
+
+/// Clamp an active-tab index into `0..len`: `None` (no tabs) stays
+/// `None`; an absent index falls back to the last tab; an out-of-range
+/// index clamps to the last tab.
+fn clamp_active_tab(idx: Option<usize>, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(idx.unwrap_or(len - 1).min(len - 1))
+}
+
+/// The subset of `ids` that still exist (`exists` decides), de-duplicated
+/// preserving order. Existence filtering happens here at restore time,
+/// never at parse time, so parse stays a faithful round-trip.
+fn restorable_tabs(ids: &[String], exists: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for id in ids {
+        if exists(id) && seen.insert(id.clone()) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
 /// Create the vault dir if needed. Seed the two sample notes (each only
 /// when missing, so re-runs never overwrite user edits) only when `seed`
 /// is set — i.e. the directory did not exist before (`new` passes
@@ -1601,6 +1983,13 @@ fn reindex(app: &mut App) {
             // next refresh_derived (see unlinked_for cache key).
             // wave4-cluster6 unlinked-panel zone (own zone).
             app.unlinked_for = None;
+            // Tabs stage-2: parked tabs' unlinked caches are keyed by
+            // the same texts/backlinks, so invalidate them too —
+            // otherwise a restored tab would reuse a stale list
+            // (`valid_for_disk` only compares the tab's own file).
+            for state in app.tab_stashes.values_mut() {
+                state.unlinked_for = None;
+            }
             // Stats once per reindex, right after the index rebuild —
             // never in view()/per frame (`stats()` re-resolves every
             // link; see the `vault_stats` field doc).
@@ -1831,6 +2220,43 @@ fn snapshot_label(name: &str) -> String {
         &base[11..13],
         suffix
     )
+}
+
+/// Index of the active tab after removing the tab at `closed_idx` from
+/// a list of `len` tabs (`active_idx` is the active index before the
+/// removal). `None` when no tabs remain. Precondition (callers uphold):
+/// `closed_idx < len` and `active_idx < len` when `len > 0`.
+fn tab_index_after_close(len: usize, closed_idx: usize, active_idx: usize) -> Option<usize> {
+    if len <= 1 {
+        return None; // empty before, or closing the sole tab
+    }
+    if closed_idx < active_idx {
+        Some(active_idx - 1) // active tab shifts down one slot
+    } else if closed_idx > active_idx {
+        Some(active_idx) // active tab unaffected
+    } else {
+        // Closing the active tab: the next tab slides into its place,
+        // unless it was the last tab, in which case the previous one.
+        Some(closed_idx.min(len - 2))
+    }
+}
+
+/// Next tab index, wrapping at the end. `None` for an empty tab list.
+fn activate_next(len: usize, active_idx: usize) -> Option<usize> {
+    if len == 0 {
+        None
+    } else {
+        Some((active_idx + 1) % len)
+    }
+}
+
+/// Previous tab index, wrapping at the start. `None` for an empty list.
+fn activate_prev(len: usize, active_idx: usize) -> Option<usize> {
+    if len == 0 {
+        None
+    } else {
+        Some((active_idx + len - 1) % len)
+    }
 }
 
 /// Folder prefixes containing `id`, shallowest first:
@@ -3390,58 +3816,229 @@ fn goto_graph_chord(shift: bool, is_g: bool) -> Option<GotoGraphChord> {
     })
 }
 
+/// Park the active tab's per-note fields into its [`TabState`]
+/// (switch-away, stage-2): every editor field moves out, leaving
+/// the live App fields at their empty defaults for the incoming
+/// tab. Callers uphold the stage-1 invariant that this runs only
+/// after the save guard passed and the incoming load succeeded,
+/// so a parked state is always clean at park time.
+fn park_active_tab(app: &mut App, old_id: String) {
+    let state = TabState {
+        id: old_id.clone(),
+        content: std::mem::replace(&mut app.content, text_editor::Content::new()),
+        dirty: std::mem::replace(&mut app.dirty, false),
+        last_edit: app.last_edit.take(),
+        last_saved_text: std::mem::take(&mut app.last_saved_text),
+        external_changed: std::mem::replace(&mut app.external_changed, false),
+        preview_blocks: std::mem::take(&mut app.preview_blocks),
+        current_headings: std::mem::take(&mut app.current_headings),
+        current_heading_infos: std::mem::take(&mut app.current_heading_infos),
+        current_unlinked: std::mem::take(&mut app.current_unlinked),
+        unlinked_for: app.unlinked_for.take(),
+    };
+    app.tab_stashes.insert(old_id, state);
+}
+
+/// Restore a parked [`TabState`] into the live App fields (the
+/// inverse of `park_active_tab`); the caller sets `current_id`
+/// and the clean flags afterwards, as in stage-1.
+fn restore_tab_state(app: &mut App, state: TabState) {
+    let TabState {
+        id: _,
+        content,
+        dirty,
+        last_edit,
+        last_saved_text,
+        external_changed,
+        preview_blocks,
+        current_headings,
+        current_heading_infos,
+        current_unlinked,
+        unlinked_for,
+    } = state;
+    app.content = content;
+    app.dirty = dirty;
+    app.last_edit = last_edit;
+    app.last_saved_text = last_saved_text;
+    app.external_changed = external_changed;
+    app.preview_blocks = preview_blocks;
+    app.current_headings = current_headings;
+    app.current_heading_infos = current_heading_infos;
+    app.current_unlinked = current_unlinked;
+    app.unlinked_for = unlinked_for;
+}
+
 /// Save a dirty current note first (aborting the switch if that
-/// fails), then load `id` into the editor.
+/// fails), then load `id` into the editor — as the active tab
+/// (stage-1 tabs): an id already in `tab_ids` is activated in place,
+/// a new id is pushed (cap `MAX_TABS`). The outgoing buffer is
+/// stashed on switch-away (see `TabStash`) and restored on
+/// reactivation only when disk still matches its last-saved text;
+/// otherwise the fresh load wins. Re-opening the already-active
+/// note is a no-op that preserves cursor/scroll (the jump helpers
+/// still move the caret afterwards).
 fn open_note(app: &mut App, id: &str) -> bool {
+    if app.current_id.as_deref() == Some(id) {
+        app.recent.touch(id.to_string());
+        app.status = format!("opened {id}");
+        return true;
+    }
     if app.dirty && !save_current(app) {
         return false;
     }
     let prev_id = app.current_id.clone();
+    let existing_idx = app.tab_ids.iter().position(|t| t.as_str() == id);
+    if existing_idx.is_none() && app.tab_ids.len() >= MAX_TABS {
+        app.status = format!("tab limit ({MAX_TABS}): close a tab first");
+        return false;
+    }
     let Some(vault) = app.vault.clone() else {
         return false;
     };
-    match vault.load(&id.to_string()) {
-        Ok(text) => {
-            app.current_id = Some(id.to_string());
-            // Backlinks/outgoing filters are per-note: clear them when
-            // the current note actually changes (sort mode persists).
-            if prev_id.as_deref() != Some(id) {
-                app.backlink_filter.clear();
-                app.outgoing_filter.clear();
-            }
-            // Reveal: any open path selects the file in the tree (focus
-            // flag is the caller's decision — tree clicks set it after).
-            app.tree_selected = Some(RowId::File(id.to_string()));
-            // Auto-reveal: expand every folder containing the opened
-            // file in the tree (selection row must be visible).
-            for ancestor in ancestor_paths(id) {
-                app.collapsed.remove(&ancestor);
-            }
-            app.content = text_editor::Content::with_text(&text);
-            app.dirty = false;
-            app.external_changed = false;
-            app.last_saved_text = text.clone();
-            app.recent.touch(id.to_string());
-            refresh_derived(app);
-            app.status = format!("opened {id}");
-            // Current-note change recenters a Local graph (same funnel
-            // as reindex's graph_dirty flag, rebuilt eagerly when the
-            // graph is already on screen).
-            if app.graph_scope == GraphScope::Local {
-                app.graph_dirty = true;
-                if app.center == CenterMode::Graph {
-                    build_graph(app);
-                    app.status = format!("opened {id}");
-                }
-            }
-            persist_session(app);
-            true
-        }
+    // Load first: a load failure leaves the outgoing note untouched
+    // (apart from the save-guard write above, as before).
+    let text = match vault.load(&id.to_string()) {
+        Ok(text) => text,
         Err(e) => {
             app.status = format!("could not open {id}: {e}");
-            false
+            return false;
+        }
+    };
+    // Park the outgoing tab's full TabState for cursor/scroll and
+    // derived-cache restore. This runs only after the incoming load
+    // succeeded and the save guard passed, so a parked state is
+    // always clean at park time.
+    if let Some(old_id) = app.current_id.clone() {
+        if old_id.as_str() != id {
+            park_active_tab(app, old_id);
         }
     }
+    // Restore the incoming parked state only when disk still
+    // matches what was last saved for it; an external edit, a
+    // rename link-rewrite, or a concurrent change discards it and
+    // the load above wins.
+    let restored = app
+        .tab_stashes
+        .remove(id)
+        .filter(|s| s.valid_for_disk(&text));
+    match restored {
+        Some(state) => restore_tab_state(app, state),
+        None => {
+            app.content = text_editor::Content::with_text(&text);
+            app.last_saved_text = text;
+            // No valid parked state: derived caches must not leak
+            // from the outgoing tab into this fresh buffer
+            // (`refresh_derived` below recomputes them).
+            app.preview_blocks.clear();
+            app.current_headings.clear();
+            app.current_heading_infos.clear();
+            app.current_unlinked.clear();
+            app.unlinked_for = None;
+        }
+    }
+    app.current_id = Some(id.to_string());
+    // Backlinks/outgoing filters are per-note: clear them when
+    // the current note actually changes (sort mode persists).
+    if prev_id.as_deref() != Some(id) {
+        app.backlink_filter.clear();
+        app.outgoing_filter.clear();
+    }
+    // Reveal: any open path selects the file in the tree (focus
+    // flag is the caller's decision — tree clicks set it after).
+    app.tree_selected = Some(RowId::File(id.to_string()));
+    // Auto-reveal: expand every folder containing the opened
+    // file in the tree (selection row must be visible).
+    for ancestor in ancestor_paths(id) {
+        app.collapsed.remove(&ancestor);
+    }
+    app.dirty = false;
+    app.external_changed = false;
+    app.last_edit = None;
+    app.recent.touch(id.to_string());
+    // Tab list: activate the existing tab or push the new one (the
+    // cap was checked above, before any load).
+    match existing_idx {
+        Some(idx) => app.active_tab = idx,
+        None => {
+            app.tab_ids.push(id.to_string());
+            app.active_tab = app.tab_ids.len() - 1;
+        }
+    }
+    refresh_derived(app);
+    app.status = format!("opened {id}");
+    // Current-note change recenters a Local graph (same funnel
+    // as reindex's graph_dirty flag, rebuilt eagerly when the
+    // graph is already on screen).
+    if app.graph_scope == GraphScope::Local {
+        app.graph_dirty = true;
+        if app.center == CenterMode::Graph {
+            build_graph(app);
+            app.status = format!("opened {id}");
+        }
+    }
+    persist_session(app);
+    true
+}
+
+/// Switch the active tab to `idx` by opening its note (stage-1:
+/// activation reloads-or-restores via `open_note`, whose save guard
+/// preserves the pre-tabs switch semantics). Out-of-range is a no-op.
+fn activate_tab(app: &mut App, idx: usize) -> bool {
+    if idx >= app.tab_ids.len() {
+        return false;
+    }
+    let id = app.tab_ids[idx].clone();
+    open_note(app, &id)
+}
+
+/// Close the tab at `idx` (stage-1): an active dirty tab is saved
+/// first (abort when the save fails, mirroring the switch guard);
+/// background tabs hold no unsaved buffer (leaving a tab saved it
+/// synchronously), so closing one is just list surgery. Closing the
+/// active tab activates the neighbour (next slides in, else
+/// previous) via `open_note` after clearing the closed buffer, so
+/// nothing is stashed for the closed id; closing the last tab
+/// leaves the Home/empty state. Updates `active_tab` via
+/// `tab_index_after_close`.
+fn close_tab(app: &mut App, idx: usize) -> bool {
+    if idx >= app.tab_ids.len() {
+        return false;
+    }
+    let was_active = app.current_id.is_some() && idx == app.active_tab;
+    if was_active && app.dirty && !save_current(app) {
+        return false;
+    }
+    let closed_id = app.tab_ids[idx].clone();
+    let new_active = tab_index_after_close(app.tab_ids.len(), idx, app.active_tab);
+    app.tab_ids.remove(idx);
+    app.tab_stashes.remove(&closed_id);
+    if was_active {
+        app.current_id = None;
+        app.content = text_editor::Content::new();
+        app.dirty = false;
+        app.last_edit = None;
+        app.last_saved_text.clear();
+        app.external_changed = false;
+        // Derived caches of the closed tab must not leak into the
+        // neighbour (or the empty state if its load fails).
+        app.preview_blocks.clear();
+        app.current_headings.clear();
+        app.current_heading_infos.clear();
+        app.current_unlinked.clear();
+        app.unlinked_for = None;
+        app.active_tab = new_active.unwrap_or(0);
+        match app.tab_ids.get(app.active_tab).cloned() {
+            Some(neighbour) => {
+                let _ = open_note(app, &neighbour);
+            }
+            None => refresh_derived(app),
+        }
+    } else {
+        app.active_tab = new_active.unwrap_or(0);
+    }
+    app.status = format!("closed {closed_id}");
+    persist_session(app);
+    true
 }
 
 /// Whether an editor action should additionally open the link at the
@@ -4064,7 +4661,12 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             | Message::PaletteRun(_)
             | Message::FocusSearch
             | Message::MoveSearchUp
-            | Message::MoveSearchDown => return Task::none(),
+            | Message::MoveSearchDown
+            | Message::ActivateTab(_)
+            | Message::CloseTab(_)
+            | Message::CloseActiveTab
+            | Message::NextTab
+            | Message::PrevTab => return Task::none(),
             _ => {}
         }
     }
@@ -4113,6 +4715,29 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ToggleRight => {
             app.show_right = !app.show_right;
             app.tree_focused = false;
+        }
+        Message::ToggleSettings => {
+            // Refresh on open (one vault scan, synchronous — vaults are
+            // local and this only runs when the overlay opens).
+            if !app.show_settings {
+                refresh_storage_bytes(app);
+            }
+            app.show_settings = !app.show_settings;
+        }
+        Message::RefreshStorage => refresh_storage_bytes(app),
+        Message::CloseSettings => app.show_settings = false,
+        Message::SetThemeMode(mode) => {
+            app.theme_mode = mode;
+            // Best-effort persistence via the Stage 0 unified writer:
+            // load the whole map, mutate `theme` only, save the whole
+            // file atomically (other keys survive). The mode applies
+            // in-memory regardless; a write failure is surfaced in
+            // the status bar only.
+            let mut data = load_settings();
+            data.insert("theme".to_string(), mode.to_str().to_string());
+            if let Err(e) = save_settings(&data) {
+                app.status = format!("settings save failed: {e}");
+            }
         }
         Message::TogglePreview => {
             app.center = match app.center {
@@ -4457,9 +5082,10 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ClearSearch => {
             // Escape precedence (subscription maps Escape here
             // unconditionally; gating lives in update): shortcuts
-            // overlay (prelude above) > command palette > goto bar >
-            // replace row > find bar > zen (only when the quick
-            // search is NOT active) > context menu > search.
+            // overlay (prelude above) > command palette > settings
+            // overlay > goto bar > replace row > find bar > zen (only
+            // when the quick search is NOT active) > context menu >
+            // search.
             let search_active = app.search_focused && !app.search_query.is_empty();
             if app.palette_open {
                 // Esc: an open command palette closes first (it is the
@@ -4467,6 +5093,8 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 // the precedence below is unchanged.
                 close_palette(app);
                 app.tree_focused = false;
+            } else if app.show_settings {
+                app.show_settings = false;
             } else if app.goto_open {
                 app.goto_open = false;
                 app.tree_focused = false;
@@ -4630,6 +5258,28 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::OutgoingFilterChanged(query) => {
             app.outgoing_filter = query;
         }
+        Message::ActivateTab(idx) => {
+            activate_tab(app, idx);
+        }
+        Message::CloseTab(idx) => {
+            close_tab(app, idx);
+        }
+        Message::CloseActiveTab => {
+            if app.current_id.is_some() {
+                let idx = app.active_tab;
+                close_tab(app, idx);
+            }
+        }
+        Message::NextTab => {
+            if let Some(idx) = activate_next(app.tab_ids.len(), app.active_tab) {
+                activate_tab(app, idx);
+            }
+        }
+        Message::PrevTab => {
+            if let Some(idx) = activate_prev(app.tab_ids.len(), app.active_tab) {
+                activate_tab(app, idx);
+            }
+        }
         Message::JumpToHeading(line_no) => {
             app.tree_focused = false;
             // Approach (iced 0.14.0, docs.rs `widget::text_editor`):
@@ -4742,6 +5392,21 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         if app.tree_selected == Some(RowId::File(old.clone())) {
                             app.tree_selected = Some(RowId::File(new_id.clone()));
                         }
+                        // Tabs stage-1: retarget the tab id (and any
+                        // stash key, defensively — the active tab has
+                        // none) so the tab list follows the rename.
+                        // Stashes of OTHER tabs may now be stale via
+                        // the link-rewrite loop above; activation
+                        // validates against disk and discards them.
+                        if let Some(pos) =
+                            app.tab_ids.iter().position(|t| t.as_str() == old.as_str())
+                        {
+                            app.tab_ids[pos] = new_id.clone();
+                        }
+                        if let Some(mut state) = app.tab_stashes.remove(&old) {
+                            state.retarget(new_id.clone());
+                            app.tab_stashes.insert(new_id.clone(), state);
+                        }
                         app.current_id = Some(new_id.clone());
                         app.backlink_filter.clear(); // current note changed (renamed)
                         app.outgoing_filter.clear(); // current note changed (renamed)
@@ -4761,6 +5426,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                             build_graph(app);
                             app.status = format!("renamed {old} -> {new_id}");
                         }
+                        persist_session(app);
                     }
                     Err(e) => {
                         logging::log_line(&format!("rename failed id={old}: {e}"));
@@ -4775,6 +5441,25 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                     Ok(()) => {
                         reindex(app);
                         normalize_selection(app);
+                        // Tabs stage-1: drop the deleted id (+stash);
+                        // the neighbour to activate is captured BEFORE
+                        // removal (it slides into the closed index, or
+                        // is the previous tab when closing the last).
+                        let mut neighbour_id: Option<String> = None;
+                        if let Some(cidx) =
+                            app.tab_ids.iter().position(|t| t.as_str() == id.as_str())
+                        {
+                            if let Some(nidx) = tab_index_after_close(
+                                app.tab_ids.len(),
+                                cidx,
+                                app.active_tab,
+                            ) {
+                                let src = if nidx >= cidx { nidx + 1 } else { nidx };
+                                neighbour_id = app.tab_ids.get(src).cloned();
+                            }
+                            app.tab_ids.remove(cidx);
+                        }
+                        app.tab_stashes.remove(&id);
                         app.current_id = None;
                         app.backlink_filter.clear(); // current note changed (deleted)
                         app.outgoing_filter.clear(); // current note changed (deleted)
@@ -4783,6 +5468,16 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         app.last_edit = None;
                         app.last_saved_text.clear();
                         app.external_changed = false;
+                        app.preview_blocks.clear();
+                        app.current_headings.clear();
+                        app.current_heading_infos.clear();
+                        app.current_unlinked.clear();
+                        app.unlinked_for = None;
+                        if let Some(nid) = neighbour_id {
+                            // Current cleared above: nothing is stashed
+                            // for the deleted id; loads the neighbour.
+                            let _ = open_note(app, &nid);
+                        }
                         refresh_derived(app);
                         rebuild_search(app);
                         // No current note anymore: a Local graph would
@@ -4793,6 +5488,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                             build_graph(app);
                         }
                         app.status = format!("moved to trash: {id}");
+                        persist_session(app);
                     }
                     Err(e) => {
                         logging::log_line(&format!("delete failed id={id}: {e}"));
@@ -5363,6 +6059,42 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
             if drained > 0 {
                 reindex(app);
+                // Tabs stage-1: ids whose files vanished leave the tab
+                // list (and their stashes) before the single-current
+                // reconciliation below. The neighbour to activate when
+                // the CURRENT tab vanished is captured pre-prune (the
+                // element sliding into its index, else the previous).
+                let mut vanished_current: Option<String> = None;
+                let mut vanished_neighbour: Option<String> = None;
+                if let Some(cur) = app.current_id.clone() {
+                    if !app.files.contains(&cur) {
+                        vanished_current = Some(cur.clone());
+                        if let Some(cidx) =
+                            app.tab_ids.iter().position(|t| t.as_str() == cur.as_str())
+                        {
+                            if let Some(nidx) = tab_index_after_close(
+                                app.tab_ids.len(),
+                                cidx,
+                                app.active_tab,
+                            ) {
+                                let src = if nidx >= cidx { nidx + 1 } else { nidx };
+                                vanished_neighbour = app.tab_ids.get(src).cloned();
+                            }
+                        }
+                    }
+                }
+                let mut tidx = app.tab_ids.len();
+                while tidx > 0 {
+                    tidx -= 1;
+                    let tid = app.tab_ids[tidx].clone();
+                    if !app.files.contains(&tid) {
+                        let new_active =
+                            tab_index_after_close(app.tab_ids.len(), tidx, app.active_tab);
+                        app.tab_ids.remove(tidx);
+                        app.tab_stashes.remove(&tid);
+                        app.active_tab = new_active.unwrap_or(0);
+                    }
+                }
                 if let (Some(vault), Some(current)) =
                     (app.vault.clone(), app.current_id.clone())
                 {
@@ -5396,6 +6128,17 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         refresh_derived(app);
                         app.status = format!("{current} was deleted on disk");
                     }
+                }
+                if let (Some(gone), Some(nid)) = (vanished_current, vanished_neighbour) {
+                    // The current buffer was cleared above (guarded:
+                    // only open when that clear actually ran); open the
+                    // neighbour (its persist writes the pruned tab
+                    // list). The deleted-file status wins last, as in
+                    // the single-current path.
+                    if app.current_id.is_none() {
+                        let _ = open_note(app, &nid);
+                    }
+                    app.status = format!("{gone} was deleted on disk");
                 }
                 rebuild_search(app);
             }
@@ -5476,13 +6219,15 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
 /// Ctrl+G goto-line, Ctrl+Shift+G graph,
 /// Ctrl+Shift+D open-or-create today's daily note (our binding; Obsidian
 /// leaves its daily-note hotkey unbound by default),
+/// Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+W / Ctrl+1..9 tab switching,
 /// Ctrl+= / Ctrl+- / Ctrl+0 editor zoom (also numpad forms via the
 /// physical key code; mapping in `zoom_action_for`),
 /// Ctrl+Shift+. zen toggle (ported binding — Ctrl+. is link-at-cursor;
-/// see the porting note in `subscription`).
+/// see the porting note in `subscription`),
 /// Ctrl+click in the editor opens the link at the clicked position
 /// (modifier state tracked via `ModifiersChanged` → `CtrlStateChanged`;
-/// the editor's post-`perform` cursor does the hit-testing).
+/// the editor's post-`perform` cursor does the hit-testing),
+/// Ctrl+, settings overlay.
 /// Also tracks window resizes (context-menu clamping) from startup.
 /// PollVault every 500ms while a vault is open; AutosaveTick every
 /// 200ms while dirty; graph Tick every 16ms only while the graph is
@@ -5508,6 +6253,13 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                 ..
             } => {
                 if modifiers.control() {
+                    if let Key::Named(Named::Tab) = key.as_ref() {
+                        return Some(if modifiers.shift() {
+                            Message::PrevTab
+                        } else {
+                            Message::NextTab
+                        });
+                    }
                     // Ctrl+/ arrives as the locale character "/" (or "?"
                     // with Shift held); iced 0.14 has no Named::Slash.
                     if let Key::Character(c) = key.as_ref() {
@@ -5559,6 +6311,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                         if c.eq_ignore_ascii_case("s") && !modifiers.shift() {
                             return Some(Message::SaveNow);
                         }
+                        if c.eq_ignore_ascii_case(",") && !modifiers.shift() {
+                            return Some(Message::ToggleSettings);
+                        }
                         if c.eq_ignore_ascii_case("h") && !modifiers.shift() {
                             return Some(Message::ToggleReplace);
                         }
@@ -5567,6 +6322,18 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                         }
                         if c.eq_ignore_ascii_case("d") && modifiers.shift() {
                             return Some(Message::OpenToday);
+                        }
+                        if c.eq_ignore_ascii_case("w") && !modifiers.shift() {
+                            return Some(Message::CloseActiveTab);
+                        }
+                        if !modifiers.shift() {
+                            if let Some(d) = c.chars().next() {
+                                if ('1'..='9').contains(&d) && c.chars().count() == 1 {
+                                    return Some(Message::ActivateTab(
+                                        (d as usize) - ('1' as usize),
+                                    ));
+                                }
+                            }
                         }
                         // Ctrl+. opens the link at the editor cursor.
                         // Deliberately NOT Ctrl+Enter: the text editor's
@@ -5653,8 +6420,8 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                     }
                     // Tree keys emit unconditionally like the search arrows;
                     // `tree_keys_active` gates them in update (palette /
-                    // find / replace / goto / shortcuts / context / search
-                    // block). Up/Down stay on MoveSearchUp/Down (palette
+                    // find / replace / goto / shortcuts / settings /
+                    // context / search block). Up/Down stay on MoveSearchUp/Down (palette
                     // and switcher precedence, then the tree fallback, are
                     // checked in those arms in update — see MoveSearchUp).
                     // Ctrl chords never reach here (control block above
@@ -5705,8 +6472,74 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     Subscription::batch(subs)
 }
 
-pub fn theme(_app: &App) -> Theme {
-    theme::dark_theme()
+// ---------------------------------------------------------------------------
+// Settings persistence for the theme key, on the Stage 0 unified writer
+// (block near `session_path`): `settings.txt` via `load_settings` /
+// `save_settings`. The `SetThemeMode` arm loads the whole map, mutates
+// `theme` only, and saves the whole file atomically — NEVER write
+// `theme=` alone with `fs::write`, that would clobber every other key
+// (`accent=`, `bind.*`, ...) in the file. Absent/invalid `theme` ->
+// Dark (`ThemeMode::default`); unknown keys ride through untouched.
+// ---------------------------------------------------------------------------
+
+/// Persisted mode from a loaded settings map (pure form for tests).
+fn theme_mode_from_settings(data: &SettingsData) -> ThemeMode {
+    data.get("theme")
+        .and_then(|value| ThemeMode::from_str(value))
+        .unwrap_or_default()
+}
+
+fn load_theme_mode() -> ThemeMode {
+    theme_mode_from_settings(&load_settings())
+}
+
+/// Recompute `storage_bytes` from a fresh vault scan. Deliberately uses
+/// vault-core's `Vault::total_bytes()` rather than any app-side cached
+/// byte count, so this section is correct regardless of which app patch
+/// set maintains a cached total.
+fn refresh_storage_bytes(app: &mut App) {
+    app.storage_bytes = app.vault.clone().and_then(|vault| vault.total_bytes().ok());
+}
+
+/// Human-readable byte size: exact bytes below 1 KiB, then KB/MB with
+/// one decimal (binary units). Same rules as the vault-size app patch's
+/// `format_vault_size` (duplicated small on purpose; dedupe at merge if
+/// both land — `1048575` therefore shows `1024.0 KB`, a documented
+/// rounding quirk just under the MB boundary).
+fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Settings Storage row for the vault size (`None` = not refreshed yet
+/// or no vault/scan failed). The State dir row is not duplicated here:
+/// the Vault section above already renders it via `state_dir_display`.
+fn storage_size_line(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(b) => format!("Vault size: {}", format_size(b)),
+        None => "Vault size: unavailable".to_string(),
+    }
+}
+
+/// Display string for the state dir given the settings file path
+/// (settings-advanced Vault-section line; pure form for tests).
+fn state_dir_display(settings_file: Option<&Path>) -> String {
+    match settings_file {
+        Some(path) => path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        None => "—".to_string(),
+    }
+}
+
+pub fn theme(app: &App) -> Theme {
+    theme::theme_for(app.theme_mode)
 }
 
 // ---------------------------------------------------------------------------
@@ -5755,14 +6588,24 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let mut base_col = column![].height(Fill);
     if topbar_visible {
         base_col = base_col.push(top_bar(app));
+        // Tabs row under the top bar; hidden with it in zen (chrome).
+        base_col = base_col.push(tab_bar(app));
     }
     base_col = base_col.push(middle);
     if status_visible {
         base_col = base_col.push(status_bar(app));
     }
     let base = base_col;
-    let content: Element<'_, Message> = if app.show_shortcuts {
+    // Overlays stack settings first, shortcuts last (topmost of the
+    // two), matching the Esc precedence in `update` (shortcuts
+    // prelude > settings). The command palette wrapping below stays
+    // topmost, as on this base.
+    let content: Element<'_, Message> = if app.show_shortcuts && app.show_settings {
+        stack![base, settings_overlay(app), shortcuts_overlay()].into()
+    } else if app.show_shortcuts {
         stack![base, shortcuts_overlay()].into()
+    } else if app.show_settings {
+        stack![base, settings_overlay(app)].into()
     } else {
         base.into()
     };
@@ -5892,6 +6735,37 @@ fn icon(bytes: &'static [u8], color: Color) -> svg::Svg<'static> {
         .style(move |_, _| svg::Style { color: Some(color) })
 }
 
+/// Tab chips row directly under the top bar (stage-1 tabs): one chip
+/// per open tab in `tab_ids` order (stem label, "●" on the active chip
+/// while dirty — background tabs hold no live buffer in this stage, so
+/// only the active tab can be dirty), the active chip highlighted, and
+/// a "+" button reusing the CreateNote flow. Always rendered with the
+/// top bar (zero tabs = just "+"). The × closes that tab without
+/// switching to it first.
+fn tab_bar(app: &App) -> Element<'_, Message> {
+    let mut bar = row![]
+        .spacing(SPACE_4)
+        .padding([SPACE_4, SPACE_12])
+        .align_y(Alignment::Center);
+    for (idx, id) in app.tab_ids.iter().enumerate() {
+        let active = idx == app.active_tab && app.current_id.is_some();
+        let stem = stats_stem(id);
+        let label = if active && app.dirty {
+            format!("● {stem}")
+        } else {
+            stem
+        };
+        let chip = button(text(label).size(13))
+            .style(theme::nav_button_style(active))
+            .padding([SPACE_4, SPACE_8])
+            .on_press(Message::ActivateTab(idx));
+        let close = ghost_button("×", false, Some(Message::CloseTab(idx)));
+        bar = bar.push(row![chip, close].spacing(0).align_y(Alignment::Center));
+    }
+    bar = bar.push(ghost_button("+", false, Some(Message::CreateNote)));
+    bar.into()
+}
+
 fn ghost_button<'a>(
     label: impl Into<String>,
     selected: bool,
@@ -6006,6 +6880,7 @@ fn top_bar(app: &App) -> Element<'_, Message> {
             app.show_right,
             Some(Message::ToggleRight)
         ),
+        ghost_button("Settings", app.show_settings, Some(Message::ToggleSettings)),
     ]
         .align_y(Alignment::Center)
         .spacing(SPACE_16)
@@ -6015,6 +6890,91 @@ fn top_bar(app: &App) -> Element<'_, Message> {
     .width(Fill)
     .style(|_| theme::panel(SURFACE_SIDEBAR))
     .into()
+}
+
+/// Settings overlay: dimmed full-window backdrop with a centered panel.
+/// MVP text button instead of a gear icon (icon wiring is a later patch).
+/// Clicking the dim outside the panel closes (mouse_area behind the
+/// panel; buttons capture their own presses). Esc/Close also close.
+/// Panel width is fixed 520px (small-window overflow is a known MVP
+/// limit). Snapshot/Trash sub-sections are intentionally absent here:
+/// their app handlers belong to the snapshot/trash-panel ports, which
+/// must land first (see the wave4 settings-chain report, Skipped).
+/// The theme toggle persists via the Stage 0 unified writer (see the
+/// `SetThemeMode` arm); the State dir line shows the canonical
+/// `settings_path()` dir.
+fn settings_overlay(app: &App) -> Element<'_, Message> {
+    let muted = theme::text_muted_for(app.theme_mode);
+    let theme_row = |label: &str, mode: ThemeMode| {
+        let selected = app.theme_mode == mode;
+        let marker = if selected { "●" } else { "○" };
+        ghost_button(
+            format!("{marker} {label}"),
+            selected,
+            Some(Message::SetThemeMode(mode)),
+        )
+        .width(Fill)
+    };
+    let panel = column![
+        row![
+            text("Settings").size(16).width(Fill),
+            ghost_button("Close", false, Some(Message::CloseSettings)),
+        ]
+        .align_y(Alignment::Center),
+        text("Theme").size(13).color(muted),
+        theme_row("Dark", ThemeMode::Dark),
+        theme_row("Light", ThemeMode::Light),
+        text("Vault").size(13).color(muted),
+        text(app.vault_path.display().to_string())
+            .size(12)
+            .color(muted)
+            .width(Fill),
+        text(format!("{} notes", app.files.len()))
+            .size(12)
+            .color(muted),
+        text(format!(
+            "State dir: {}",
+            state_dir_display(Some(&settings_path()))
+        ))
+        .size(12)
+        .color(muted)
+        .width(Fill),
+        text("Storage").size(13).color(muted),
+        text(storage_size_line(app.storage_bytes))
+            .size(12)
+            .color(muted),
+        ghost_button("Refresh sizes", false, Some(Message::RefreshStorage)),
+        text("Shortcuts").size(13).color(muted),
+        text("Ctrl+B files sidebar · Ctrl+Shift+B inspector")
+            .size(12)
+            .color(muted),
+        text("Ctrl+E editor/preview · Ctrl+O search · Ctrl+S save")
+            .size(12)
+            .color(muted),
+        text("Ctrl+, settings · Esc closes settings")
+            .size(12)
+            .color(muted),
+        text(format!(
+            "Rustanium {} — local vault only, no account or sync.",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .size(12)
+        .color(muted)
+        .width(Fill),
+        ghost_button("Close", false, Some(Message::CloseSettings)),
+    ]
+    .spacing(SPACE_12)
+    .padding(SPACE_16);
+
+    let dim = container(container(panel).width(520.0).style(theme::panel_themed))
+        .width(Fill)
+        .height(Fill)
+        .center_x(Fill)
+        .center_y(Fill)
+        .style(|_theme: &Theme| {
+            container::Style::default().background(Color::from_rgba8(0, 0, 0, 0.45))
+        });
+    mouse_area(dim).on_press(Message::CloseSettings).into()
 }
 
 enum TreeRow {
@@ -6245,6 +7205,9 @@ fn current_visible_ids(app: &App) -> Vec<RowId> {
 /// command palette, the find bar, or its replace row (Esc-ladder
 /// steps above find; `replace_open` implies `find_open` today, both
 /// are gated explicitly so the gate stays correct if that changes).
+/// The settings overlay (Ctrl+,) is gated the same way: it is an
+/// Esc-ladder consumer above find, so tree keys stay inert while it
+/// is open even if the tree still holds inferred focus underneath.
 #[allow(clippy::too_many_arguments)]
 fn tree_keys_gate(
     tree_focused: bool,
@@ -6257,6 +7220,7 @@ fn tree_keys_gate(
     palette_open: bool,
     replace_open: bool,
     find_open: bool,
+    show_settings: bool,
 ) -> bool {
     tree_focused
         && !search_focused
@@ -6268,6 +7232,7 @@ fn tree_keys_gate(
         && !palette_open
         && !replace_open
         && !find_open
+        && !show_settings
 }
 
 /// Gate for tree keys. Single place to extend when new overlays land
@@ -6285,6 +7250,7 @@ fn tree_keys_active(app: &App) -> bool {
         app.palette_open,
         app.replace_open,
         app.find_open,
+        app.show_settings,
     )
 }
 
@@ -6760,7 +7726,7 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
     container(parts)
         .width(LEFT_WIDTH)
         .height(Fill)
-        .style(|_| theme::panel(SURFACE_SIDEBAR))
+        .style(theme::panel_themed)
         .into()
 }
 
@@ -6876,7 +7842,7 @@ fn home_dashboard(app: &App) -> Element<'_, Message> {
     .width(Fill)
     .height(Fill)
     .align_x(Alignment::Center)
-    .style(|_| theme::panel(SURFACE_CANVAS))
+    .style(theme::panel_themed)
     .into()
 }
 
@@ -7019,7 +7985,7 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                     .width(Fill)
                     .height(Fill)
                     .align_x(Alignment::Center)
-                    .style(|_| theme::panel(SURFACE_CANVAS))
+                    .style(theme::panel_themed)
                     .into()
                 }
             }
@@ -7068,7 +8034,7 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                 .width(Fill)
                 .height(Fill)
                 .align_x(Alignment::Center)
-                .style(|_| theme::panel(SURFACE_CANVAS))
+                .style(theme::panel_themed)
                 .into();
                 match app.context_menu {
                     Some(anchor) => {
@@ -7666,7 +8632,7 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
     container(body)
         .width(RIGHT_WIDTH)
         .height(Fill)
-        .style(|_| theme::panel(SURFACE_SIDEBAR))
+        .style(theme::panel_themed)
         .into()
 }
 
@@ -8318,6 +9284,11 @@ mod tests {
             note: Some("folder/我的 note.md".to_string()),
             // Already in serialized (sorted) order: 'a' < '资'.
             collapsed: vec!["a/b".to_string(), "资料".to_string()],
+            tabs: vec![
+                "folder/我的 note.md".to_string(),
+                "other.md".to_string(),
+            ],
+            active_tab: Some(0),
         };
         assert_eq!(parse_session(&serialize_session(&data)), data);
     }
@@ -8365,6 +9336,7 @@ mod tests {
             vault: Some(PathBuf::from("/tmp/a\nnote=evil")),
             note: Some("x.md".to_string()),
             collapsed: vec!["z".to_string(), "a".to_string(), "z".to_string()],
+            ..Default::default()
         };
         let text = serialize_session(&data);
         // Sorted + deduped collapsed lines.
@@ -8502,6 +9474,172 @@ mod tests {
             saved_collapsed
         );
         assert!(scan_b.iter().any(|id| id == "Meetings/Weekly.md"));
+    }
+
+    // -- tabs stage-1 (pure helpers + session tab= lines; ported from
+    //    tabs-v2-patch / session-tabs-patch test bodies) -------------------
+    //
+    // Handlers (open/activate/close/poll/restore) are GUI-only here and
+    // need the manual QA in REPORT.md; only the pure index arithmetic
+    // and the session format are covered below.
+
+    #[test]
+    fn tab_index_after_close_empty_and_sole_tab() {
+        assert_eq!(tab_index_after_close(0, 0, 0), None);
+        assert_eq!(tab_index_after_close(1, 0, 0), None);
+    }
+
+    #[test]
+    fn tab_index_after_close_active_last() {
+        // Closing the active last tab activates the previous one.
+        assert_eq!(tab_index_after_close(3, 2, 2), Some(1));
+        assert_eq!(tab_index_after_close(2, 1, 1), Some(0));
+    }
+
+    #[test]
+    fn tab_index_after_close_active_middle() {
+        // Closing the active middle tab activates the next tab, which
+        // slides into the same index.
+        assert_eq!(tab_index_after_close(3, 1, 1), Some(1));
+        assert_eq!(tab_index_after_close(5, 2, 2), Some(2));
+    }
+
+    #[test]
+    fn tab_index_after_close_before_active_shifts() {
+        // Closing a tab before the active one shifts active down by 1.
+        assert_eq!(tab_index_after_close(3, 0, 2), Some(1));
+        assert_eq!(tab_index_after_close(4, 1, 3), Some(2));
+    }
+
+    #[test]
+    fn tab_index_after_close_after_active_unchanged() {
+        assert_eq!(tab_index_after_close(3, 2, 0), Some(0));
+        assert_eq!(tab_index_after_close(4, 3, 1), Some(1));
+    }
+
+    #[test]
+    fn tab_activate_next_prev_wrap_and_empty() {
+        assert_eq!(activate_next(0, 0), None);
+        assert_eq!(activate_prev(0, 0), None);
+        assert_eq!(activate_next(3, 0), Some(1));
+        assert_eq!(activate_next(3, 2), Some(0)); // wraps forward
+        assert_eq!(activate_prev(3, 0), Some(2)); // wraps backward
+        assert_eq!(activate_prev(3, 2), Some(1));
+        assert_eq!(activate_next(1, 0), Some(0)); // single tab: stays
+        assert_eq!(activate_prev(1, 0), Some(0));
+    }
+
+    #[test]
+    fn session_tabs_roundtrip() {
+        let data = SessionData {
+            vault: Some(PathBuf::from("/vaults/main")),
+            note: Some("folder/b.md".to_string()),
+            collapsed: vec!["folder".to_string()],
+            tabs: vec![
+                "a.md".to_string(),
+                "folder/b.md".to_string(),
+                "c.md".to_string(),
+            ],
+            active_tab: Some(1),
+        };
+        let text = serialize_session(&data);
+        // note= mirrors the active tab (downgrade compat), tab= lines in
+        // tab order, active_tab= index present.
+        assert!(text.contains("note=folder/b.md\n"), "text={text:?}");
+        assert!(text.contains("tab=folder/b.md\n"), "text={text:?}");
+        assert!(text.contains("active_tab=1\n"), "text={text:?}");
+        assert_eq!(parse_session(&text), data);
+    }
+
+    #[test]
+    fn session_legacy_note_only_parses_as_single_tab() {
+        let data = parse_session("vault=/v\nnote=only.md\ncollapsed=f\n");
+        assert!(data.tabs.is_empty());
+        assert_eq!(data.active_tab, None);
+        assert_eq!(session_tab_ids(&data), vec!["only.md".to_string()]);
+        // When tab= lines exist they win over note=.
+        let data =
+            parse_session("note=only.md\ntab=a.md\ntab=b.md\nactive_tab=0\n");
+        assert_eq!(
+            session_tab_ids(&data),
+            vec!["a.md".to_string(), "b.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn clamp_active_tab_bounds() {
+        assert_eq!(clamp_active_tab(Some(0), 3), Some(0));
+        assert_eq!(clamp_active_tab(Some(2), 3), Some(2));
+        assert_eq!(clamp_active_tab(Some(9), 3), Some(2)); // out of range -> last
+        assert_eq!(clamp_active_tab(None, 3), Some(2)); // absent -> last
+        assert_eq!(clamp_active_tab(Some(0), 0), None);
+        assert_eq!(clamp_active_tab(None, 0), None);
+    }
+
+    #[test]
+    fn restorable_tabs_filters_missing_and_dedupes() {
+        let ids = vec![
+            "a.md".to_string(),
+            "gone.md".to_string(),
+            "a.md".to_string(),
+            "c.md".to_string(),
+        ];
+        let kept = restorable_tabs(&ids, |id| id == "a.md" || id == "c.md");
+        assert_eq!(kept, vec!["a.md".to_string(), "c.md".to_string()]);
+        assert!(restorable_tabs(&ids, |_| false).is_empty());
+    }
+
+    // -- tabs stage-2: pure TabState model (no App, no GUI) ----------------
+
+    #[test]
+    fn tab_state_from_text_is_clean_with_empty_derived_fields() {
+        let tab = TabState::from_text("a.md".to_string(), "# Hi\nbody");
+        assert_eq!(tab.id, "a.md");
+        assert_eq!(tab.content.text(), "# Hi\nbody");
+        assert!(!tab.dirty);
+        assert!(!tab.external_changed);
+        assert_eq!(tab.last_edit, None);
+        assert_eq!(tab.last_saved_text, "# Hi\nbody");
+        assert!(tab.preview_blocks.is_empty());
+        assert!(tab.current_headings.is_empty());
+        assert!(tab.current_heading_infos.is_empty());
+        assert!(tab.current_unlinked.is_empty());
+        assert_eq!(tab.unlinked_for, None);
+    }
+
+    #[test]
+    fn tab_state_valid_for_disk_only_when_unchanged() {
+        let tab = TabState::from_text("a.md".to_string(), "body");
+        assert!(tab.valid_for_disk("body"));
+        assert!(!tab.valid_for_disk("body edited elsewhere"));
+        assert!(!tab.valid_for_disk(""));
+    }
+
+    #[test]
+    fn tab_state_mark_saved_clears_flags_and_updates_disk_text() {
+        let mut tab = TabState::from_text("a.md".to_string(), "body");
+        tab.dirty = true;
+        tab.external_changed = true;
+        tab.last_edit = Some(Instant::now());
+        tab.mark_saved("saved body".to_string());
+        assert!(!tab.dirty);
+        assert!(!tab.external_changed);
+        assert_eq!(tab.last_edit, None);
+        assert_eq!(tab.last_saved_text, "saved body");
+        assert!(tab.valid_for_disk("saved body"));
+        assert!(!tab.valid_for_disk("body"));
+    }
+
+    #[test]
+    fn tab_state_retarget_renames_and_clears_unlinked_owner() {
+        let mut tab = TabState::from_text("old.md".to_string(), "body");
+        tab.unlinked_for = Some("old.md".to_string());
+        tab.retarget("new.md".to_string());
+        assert_eq!(tab.id, "new.md");
+        // Cache key named the old owner: cleared so activation
+        // recomputes unlinked mentions for the new id.
+        assert_eq!(tab.unlinked_for, None);
+        assert!(tab.valid_for_disk("body"));
     }
 
     // -- editor font zoom ----------------------------------------------------
@@ -10382,22 +11520,24 @@ mod tests {
     fn tree_keys_gate_blocks_other_keyboard_consumers() {
         // (tree_focused, search_focused, show_left, zen, goto_open,
         //  show_shortcuts, context_open, palette_open, replace_open,
-        //  find_open)
-        assert!(tree_keys_gate(true, false, true, false, false, false, false, false, false, false));
+        //  find_open, show_settings)
+        assert!(tree_keys_gate(true, false, true, false, false, false, false, false, false, false, false));
         // Not tree-focused, or left panel hidden: inert.
-        assert!(!tree_keys_gate(false, false, true, false, false, false, false, false, false, false));
-        assert!(!tree_keys_gate(true, false, false, false, false, false, false, false, false, false));
+        assert!(!tree_keys_gate(false, false, true, false, false, false, false, false, false, false, false));
+        assert!(!tree_keys_gate(true, false, false, false, false, false, false, false, false, false, false));
         // Each competing keyboard consumer blocks the tree.
-        assert!(!tree_keys_gate(true, true, true, false, false, false, false, false, false, false));
-        assert!(!tree_keys_gate(true, false, true, true, false, false, false, false, false, false));
-        assert!(!tree_keys_gate(true, false, true, false, true, false, false, false, false, false));
-        assert!(!tree_keys_gate(true, false, true, false, false, true, false, false, false, false));
-        assert!(!tree_keys_gate(true, false, true, false, false, false, true, false, false, false));
+        assert!(!tree_keys_gate(true, true, true, false, false, false, false, false, false, false, false));
+        assert!(!tree_keys_gate(true, false, true, true, false, false, false, false, false, false, false));
+        assert!(!tree_keys_gate(true, false, true, false, true, false, false, false, false, false, false));
+        assert!(!tree_keys_gate(true, false, true, false, false, true, false, false, false, false, false));
+        assert!(!tree_keys_gate(true, false, true, false, false, false, true, false, false, false, false));
         // Stacked onto current main: Ctrl+P palette, replace row and
         // find bar are Esc-ladder keyboard consumers too.
-        assert!(!tree_keys_gate(true, false, true, false, false, false, false, true, false, false));
-        assert!(!tree_keys_gate(true, false, true, false, false, false, false, false, true, false));
-        assert!(!tree_keys_gate(true, false, true, false, false, false, false, false, false, true));
+        assert!(!tree_keys_gate(true, false, true, false, false, false, false, true, false, false, false));
+        assert!(!tree_keys_gate(true, false, true, false, false, false, false, false, true, false, false));
+        assert!(!tree_keys_gate(true, false, true, false, false, false, false, false, false, true, false));
+        // Settings overlay (Ctrl+,) stacked on main: also blocks.
+        assert!(!tree_keys_gate(true, false, true, false, false, false, false, false, false, false, true));
     }
 
     // -- tree stack: keyboard navigation follows filtered rows ----------
@@ -10535,6 +11675,226 @@ mod tests {
         assert!(!show_trash(0));
         assert!(show_trash(1));
         assert!(show_trash(5));
+    }
+
+    // -- settings Stage 0 (canonical path + unified whole-file writer;
+    //    consolidated into this single tests module) --
+    #[test]
+    fn settings_stage0_path_shares_session_dir() {
+        // Canonical path = `session_path()` with only the file name
+        // swapped: same state dir on every OS (Windows/macOS included),
+        // never a second resolver that could split settings across files.
+        assert_eq!(
+            settings_path(),
+            session_path().with_file_name("settings.txt")
+        );
+        assert_eq!(settings_path().parent(), session_path().parent());
+        assert_eq!(
+            settings_path().file_name(),
+            Some(std::ffi::OsStr::new("settings.txt"))
+        );
+    }
+
+    #[test]
+    fn settings_stage0_parse_tolerant_unknown_preserved_last_wins() {
+        let text = "garbage without equals\n\
+                    =orphan\n\
+                    theme=light\n\
+                    accent=amber\n\
+                    theme=dark\n\
+                    empty=\n\
+                    spaced = violet \n\
+                    future.key=some value\n";
+        let parsed = parse_settings(text);
+        // Last valid value wins, mirroring parse_session / chain parsers.
+        assert_eq!(parsed.get("theme").map(|v| v.as_str()), Some("dark"));
+        // Unknown-to-this-stage keys are preserved, not dropped: they
+        // must survive a load->save roundtrip by another key's owner.
+        assert_eq!(parsed.get("accent").map(|v| v.as_str()), Some("amber"));
+        assert_eq!(
+            parsed.get("future.key").map(|v| v.as_str()),
+            Some("some value")
+        );
+        // Key/value ends are trimmed; interior spaces are kept.
+        assert_eq!(parsed.get("spaced").map(|v| v.as_str()), Some("violet"));
+        assert!(!parsed.contains_key("empty"));
+        assert!(!parsed.contains_key(""));
+        assert_eq!(parse_settings(""), SettingsData::new());
+        // CRLF line endings parse like LF.
+        let crlf = parse_settings("theme=light\r\naccent=teal\r\n");
+        assert_eq!(crlf.get("theme").map(|v| v.as_str()), Some("light"));
+        assert_eq!(crlf.get("accent").map(|v| v.as_str()), Some("teal"));
+    }
+
+    #[test]
+    fn settings_stage0_serialize_roundtrip_sorted_and_clean() {
+        let mut data = SettingsData::new();
+        data.insert("theme".to_string(), "light".to_string());
+        data.insert("accent".to_string(), "amber".to_string());
+        data.insert("bind.toggle_settings".to_string(), "ctrl+comma".to_string());
+        // Sorted by key (BTreeMap): deterministic whole-file output.
+        assert_eq!(
+            serialize_settings(&data),
+            "accent=amber\nbind.toggle_settings=ctrl+comma\ntheme=light\n"
+        );
+        assert_eq!(parse_settings(&serialize_settings(&data)), data);
+        // CR/LF in a value cannot forge a new key; entries with an
+        // empty key/value or '=' in the key are dropped on serialize.
+        let mut dirty = SettingsData::new();
+        dirty.insert("theme".to_string(), "dark\naccent=violet".to_string());
+        dirty.insert("".to_string(), "x".to_string());
+        dirty.insert("a=b".to_string(), "x".to_string());
+        dirty.insert("empty".to_string(), " \n".to_string());
+        let parsed = parse_settings(&serialize_settings(&dirty));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed.get("theme").map(|v| v.as_str()),
+            Some("darkaccent=violet")
+        );
+    }
+
+    #[test]
+    fn settings_stage0_write_read_roundtrip_whole_file_no_temp_left() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rustanium-settings-stage0-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Parent dir does not exist yet: the write must create it.
+        let path = dir.join("settings.txt");
+
+        let mut data = SettingsData::new();
+        data.insert("theme".to_string(), "light".to_string());
+        data.insert("accent".to_string(), "teal".to_string());
+        write_settings_to(&path, &data).expect("write settings");
+        assert_eq!(read_settings_from(&path), data);
+
+        // Whole-file rewrite with one key changed keeps the other key:
+        // the chain/accent single-key-writer clobber scenario, via the
+        // load -> mutate -> save-the-whole-map contract.
+        let mut updated = read_settings_from(&path);
+        updated.insert("accent".to_string(), "amber".to_string());
+        write_settings_to(&path, &updated).expect("rewrite settings");
+        let reread = read_settings_from(&path);
+        assert_eq!(reread, updated);
+        assert_eq!(reread.get("theme").map(|v| v.as_str()), Some("light"));
+
+        // Missing file reads as an empty map (callers apply defaults).
+        assert_eq!(
+            read_settings_from(&dir.join("missing.txt")),
+            SettingsData::new()
+        );
+
+        // The atomic write leaves no temp files behind.
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read temp dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".settings-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- settings overlay theme persistence on the Stage 0 writer
+    //    (consolidated into single mod tests; adapted from the chain's
+    //    `settings_theme_*` tests, whose single-key parse/serialize/
+    //    save helpers were replaced by the Stage 0 whole-map writer) --
+    #[test]
+    fn settings_theme_parse_serialize_roundtrip() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let mut data = SettingsData::new();
+            data.insert("theme".to_string(), mode.to_str().to_string());
+            let text = serialize_settings(&data);
+            assert_eq!(text, format!("theme={}\n", mode.to_str()));
+            assert_eq!(theme_mode_from_settings(&parse_settings(&text)), mode);
+        }
+    }
+
+    #[test]
+    fn settings_theme_parse_tolerant() {
+        // Absent/invalid -> Dark; last valid `theme` line wins; an
+        // unknown key is ignored by the theme reader (it stays in the
+        // Stage 0 map — see the settings_stage0_* tests).
+        let mode_of = |text: &str| theme_mode_from_settings(&parse_settings(text));
+        assert_eq!(mode_of(""), ThemeMode::Dark);
+        assert_eq!(mode_of("garbage line\nfoo=bar\n"), ThemeMode::Dark);
+        assert_eq!(mode_of("theme=solarized\n"), ThemeMode::Dark);
+        assert_eq!(mode_of("theme = light \n"), ThemeMode::Light);
+        // Last valid theme line wins.
+        assert_eq!(mode_of("theme=light\ntheme=dark\n"), ThemeMode::Dark);
+        // Case-insensitive value (ThemeMode::from_str).
+        assert_eq!(mode_of("theme=LIGHT\n"), ThemeMode::Light);
+    }
+
+    #[test]
+    fn settings_theme_temp_file_roundtrip() {
+        let unique = format!(
+            "rustanium-settings-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let path = dir.join("settings.txt");
+        let result = (|| -> std::io::Result<()> {
+            // The exact SetThemeMode save contract (load -> mutate
+            // `theme` -> save the whole file) through the Stage 0
+            // writer: a pre-existing unrelated key must survive the
+            // rewrite (the chain's single-key writer clobbered it).
+            let mut data = SettingsData::new();
+            data.insert("accent".to_string(), "amber".to_string());
+            write_settings_to(&path, &data)?;
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                let mut data = read_settings_from(&path);
+                data.insert("theme".to_string(), mode.to_str().to_string());
+                write_settings_to(&path, &data)?;
+                let reread = read_settings_from(&path);
+                assert_eq!(theme_mode_from_settings(&reread), mode);
+                assert_eq!(reread.get("accent").map(|v| v.as_str()), Some("amber"));
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        result.expect("temp settings roundtrip");
+    }
+
+    #[test]
+    fn settings_state_dir_display_cases() {
+        assert_eq!(
+            state_dir_display(Some(Path::new(
+                "/home/u/.local/state/rustanium/settings.txt"
+            ))),
+            "/home/u/.local/state/rustanium"
+        );
+        assert_eq!(state_dir_display(None), "—");
+        assert_eq!(state_dir_display(Some(Path::new("settings.txt"))), "");
+    }
+
+    #[test]
+    fn settings_storage_format_size_boundaries() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1024), "1.0 KB");
+        // Documented quirk (matches vault-size rules): just under 1 MiB
+        // rounds to 1024.0 KB at one decimal instead of promoting to MB.
+        assert_eq!(format_size(1_048_575), "1024.0 KB");
+        assert_eq!(format_size(1_048_576), "1.0 MB");
+        assert_eq!(format_size(1_572_864), "1.5 MB");
+    }
+
+    #[test]
+    fn settings_storage_size_line_composition() {
+        assert_eq!(storage_size_line(Some(0)), "Vault size: 0 B");
+        assert_eq!(storage_size_line(Some(2048)), "Vault size: 2.0 KB");
+        assert_eq!(storage_size_line(None), "Vault size: unavailable");
     }
 }
 

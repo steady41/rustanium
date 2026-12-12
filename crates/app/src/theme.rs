@@ -1,5 +1,9 @@
 //! Design tokens for app-shell: spacing, radii, surfaces, accent, text.
-//! Dark-first; a light palette is provided but not wired to a toggle yet.
+//! Dark-first; `ThemeMode` + `theme_for` wire the light palette to the
+//! in-app Settings toggle (see lib.rs). Widget style helpers below derive
+//! colors from the active theme palette so both modes render correctly;
+//! `editor_style` is the a11y exception and stays const-based (see its
+//! own doc comment).
 
 use iced::border;
 use iced::theme::Palette;
@@ -97,6 +101,69 @@ pub fn light_theme() -> Theme {
     )
 }
 
+/// User-selectable theme mode, persisted by the app shell
+/// (`settings.txt`, see lib.rs). Dark is the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    /// Parse a persisted token (`dark`/`light`, case-insensitive,
+    /// surrounding whitespace ignored). Unknown tokens -> `None`.
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            _ => None,
+        }
+    }
+
+    pub fn to_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+}
+
+/// The `iced` theme for a mode (the existing palettes above).
+pub fn theme_for(mode: ThemeMode) -> Theme {
+    match mode {
+        ThemeMode::Dark => dark_theme(),
+        ThemeMode::Light => light_theme(),
+    }
+}
+
+/// Primary text token for a mode, for call sites that cannot take the
+/// active `Theme`. (Most shell text still uses the dark consts directly;
+/// see the settings patch notes for that limitation.)
+pub fn text_primary_for(mode: ThemeMode) -> Color {
+    match mode {
+        ThemeMode::Dark => TEXT_PRIMARY,
+        ThemeMode::Light => LIGHT_TEXT_PRIMARY,
+    }
+}
+
+/// Muted text token for a mode (see `text_primary_for`).
+pub fn text_muted_for(mode: ThemeMode) -> Color {
+    match mode {
+        ThemeMode::Dark => TEXT_MUTED,
+        ThemeMode::Light => LIGHT_TEXT_MUTED,
+    }
+}
+
+fn with_alpha(color: Color, alpha: f32) -> Color {
+    Color {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+        a: alpha,
+    }
+}
+
 /// Full-height panel surface: flat corners, hairline border all round.
 pub fn panel(color: Color) -> container::Style {
     container::Style::default()
@@ -156,18 +223,42 @@ pub fn code_surface_style() -> container::Style {
         })
 }
 
+/// Mode-aware panel surface derived from the active theme palette
+/// (palette background + hairline border from palette text at low
+/// alpha). Replaces `panel(SURFACE_*)` call sites; the sidebar/canvas
+/// distinction collapses to the palette background in both modes.
+pub fn panel_themed(theme: &Theme) -> container::Style {
+    let palette = theme.palette();
+    container::Style::default()
+        .background(palette.background)
+        .border(Border {
+            color: with_alpha(palette.text, 0.12),
+            width: 1.0,
+            radius: border::radius(0.0),
+        })
+        .text_color(palette.text)
+}
+
 /// Row style for file-tree entries and ghost toolbar buttons.
 /// Selected rows get a soft accent wash; hover gets the floating surface.
 pub fn nav_button_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme: &Theme, status: button::Status| {
+    move |theme: &Theme, status: button::Status| {
+        // Palette-derived so the active ThemeMode applies everywhere this
+        // style is used (dark appearance shifts only slightly: accent
+        // washes replace the old solid soft/floating surfaces).
+        let palette = theme.palette();
         let (background, text_color) = if selected {
-            (Some(Background::Color(ACCENT_SOFT)), TEXT_PRIMARY)
+            (
+                Some(Background::Color(with_alpha(palette.primary, 0.18))),
+                palette.text,
+            )
         } else {
             match status {
-                button::Status::Hovered | button::Status::Pressed => {
-                    (Some(Background::Color(SURFACE_FLOATING)), TEXT_PRIMARY)
-                }
-                _ => (None, TEXT_MUTED),
+                button::Status::Hovered | button::Status::Pressed => (
+                    Some(Background::Color(with_alpha(palette.primary, 0.10))),
+                    palette.text,
+                ),
+                _ => (None, with_alpha(palette.text, 0.65)),
             }
         };
         button::Style {
@@ -183,26 +274,29 @@ pub fn nav_button_style(selected: bool) -> impl Fn(&Theme, button::Status) -> bu
     }
 }
 
-/// Search field style: floating surface, muted placeholder.
-/// Focused: accent border (visible focus ring, A11Y.md R1); every other
-/// status keeps the original hairline border unchanged.
-pub fn search_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+/// Search field style: raised tint over the panel, muted placeholder.
+/// Palette-derived (see `nav_button_style`) so light mode renders light.
+/// Focused keeps the a11y accent focus ring (A11Y.md R1: 2px accent
+/// border, now `palette.primary` so it follows the mode); every other
+/// status uses the palette hairline.
+pub fn search_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let palette = theme.palette();
     let (border_color, border_width) = if matches!(status, text_input::Status::Focused { .. }) {
-        (ACCENT, 2.0)
+        (palette.primary, 2.0)
     } else {
-        (BORDER, 1.0)
+        (with_alpha(palette.text, 0.15), 1.0)
     };
     text_input::Style {
-        background: Background::Color(SURFACE_FLOATING),
+        background: Background::Color(with_alpha(palette.primary, 0.12)),
         border: Border {
             color: border_color,
             width: border_width,
             radius: border::radius(RADIUS_MD),
         },
-        icon: TEXT_MUTED,
-        placeholder: TEXT_MUTED,
-        value: TEXT_PRIMARY,
-        selection: ACCENT_SOFT,
+        icon: with_alpha(palette.text, 0.55),
+        placeholder: with_alpha(palette.text, 0.55),
+        value: palette.text,
+        selection: with_alpha(palette.primary, 0.35),
     }
 }
 
@@ -264,5 +358,34 @@ pub fn scrollbar_style(theme: &Theme, status: scrollable::Status) -> scrollable:
         vertical_rail: rail,
         horizontal_rail: rail,
         ..scrollable::default(theme, status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_theme_mode_str_roundtrip() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            assert_eq!(ThemeMode::from_str(mode.to_str()), Some(mode));
+        }
+    }
+
+    #[test]
+    fn settings_theme_mode_from_str_tolerant() {
+        assert_eq!(ThemeMode::from_str(" Dark "), Some(ThemeMode::Dark));
+        assert_eq!(ThemeMode::from_str("LIGHT"), Some(ThemeMode::Light));
+        assert_eq!(ThemeMode::from_str("solarized"), None);
+        assert_eq!(ThemeMode::from_str(""), None);
+    }
+
+    #[test]
+    fn settings_theme_for_selects_palette_background() {
+        assert_eq!(theme_for(ThemeMode::Dark).palette().background, SURFACE_CANVAS);
+        assert_eq!(
+            theme_for(ThemeMode::Light).palette().background,
+            LIGHT_SURFACE_CANVAS
+        );
     }
 }
