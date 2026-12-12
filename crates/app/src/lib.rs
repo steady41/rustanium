@@ -6604,8 +6604,12 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
     let show_dropdown =
         (app.search_focused || !app.search_query.is_empty()) && !app.search_results.is_empty();
     if show_dropdown {
+        // Section rhythm SPACE_8 inside the dropdown (same as the
+        // inspector/home section columns); row padding stays compact
+        // [SPACE_4, SPACE_8]. The spacer before "In text" below gives
+        // that header a SPACE_8+SPACE_8 lead-in (stats_col pattern).
         let mut dropdown = column![section_header("Results")]
-            .spacing(SPACE_4)
+            .spacing(SPACE_8)
             .padding([0.0, SPACE_12]);
         let mut divider_shown = false;
         for (i, item) in app.search_results.iter().enumerate() {
@@ -6619,32 +6623,52 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                         format!("{label} ({id})")
                     };
                     dropdown = dropdown.push(
-                        button(ui_text(label).size(13).width(Fill))
-                            .width(Fill)
-                            .style(theme::nav_button_style(selected))
-                            .padding([SPACE_4, SPACE_8])
-                            .on_press(Message::OpenFile(id.clone())),
+                        button(
+                            ui_text(label)
+                                .size(13)
+                                .width(Fill)
+                                .wrapping(Wrapping::None),
+                        )
+                        .width(Fill)
+                        .clip(true)
+                        .style(theme::nav_button_style(selected))
+                        .padding([SPACE_4, SPACE_8])
+                        .on_press(Message::OpenFile(id.clone())),
                     );
                 }
                 DropdownItem::Hit(hit) => {
                     if !divider_shown {
+                        // Spacer before the sub-header: lead-in is
+                        // column spacing SPACE_8 + this SPACE_8 = 16,
+                        // vs 8 between rows (stats_col pattern).
+                        dropdown = dropdown.push(container("").height(SPACE_8));
                         dropdown = dropdown
                             .push(section_header("In text"));
                         divider_shown = true;
                     }
                     let meta = format!("{} · line {}", file_label(&hit.id), hit.line_no);
                     // Snippet is pre-bounded by switcher (trimmed line,
-                    // max 160 chars); iced text wraps it in the sidebar.
-                    // True single-line ellipsis is a follow-up.
+                    // max 160 chars). Tree-row hard-clip pattern:
+                    // Wrapping::None + clip(true) keeps snippet/meta
+                    // on one line, clipped at the row edge -- no
+                    // manual char-level cut of either string.
                     dropdown = dropdown.push(
                         button(
                             column![
-                                ui_text(hit.snippet.clone()).size(13).width(Fill),
-                                ui_text(meta).size(12).color(TEXT_MUTED),
+                                ui_text(hit.snippet.clone())
+                                    .size(13)
+                                    .width(Fill)
+                                    .wrapping(Wrapping::None),
+                                ui_text(meta)
+                                    .size(12)
+                                    .color(TEXT_MUTED)
+                                    .width(Fill)
+                                    .wrapping(Wrapping::None),
                             ]
                             .spacing(SPACE_4),
                         )
                         .width(Fill)
+                        .clip(true)
                         .style(theme::nav_button_style(selected))
                         .padding([SPACE_4, SPACE_8])
                         .on_press(Message::OpenHit(hit.clone())),
