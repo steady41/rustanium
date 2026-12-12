@@ -14,7 +14,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5 (node24; was v4/node20)
+        with:
+          # Token is read-only and never pushed with; do not persist it in
+          # the local git config (mirrors cargo-audit.yml).
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
@@ -23,7 +27,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (pinned 2026-12-10 per ci-yaml-audit)
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2 tag tip, node24)
 
       - name: Test workspace
         run: cargo test --workspace
@@ -35,7 +39,7 @@ jobs:
         run: cargo build --release -p app
 
       - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6 (node24; v5 still defaults to node20)
         with:
           name: rustanium-linux-x64
           path: target/release/rustanium
@@ -43,7 +47,7 @@ jobs:
           retention-days: 7
 
       - name: Upload Cargo.lock
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6 (node24; v5 still defaults to node20)
         with:
           name: workspace-cargo-lock
           path: Cargo.lock

@@ -1,6 +1,4 @@
-# DRAFT — not yet in the repo. Maintainer/integrator: after review, copy to
-# .github/workflows/cargo-audit.yml. Rollout expectations: see
-# CARGO_AUDIT_PLAN.md next to this draft (not copied to the repo by default).
+# Live workflow (tracked as .github/workflows/cargo-audit.yml).
 #
 # Justification for the action choice: rustsec/audit-check is RustSec's own
 # maintained action, pinned here to v2.0.0, and reports advisories as job
@@ -34,7 +32,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5 (node24; was v4/node20)
         with:
           # Token is read-only and never pushed with; do not persist it in
           # the local git config (SECURITY.md section 2, finding 3).
@@ -45,6 +43,6 @@ jobs:
       # when known advisories affect locked dependencies — by design; see
       # CARGO_AUDIT_PLAN.md in the draft bundle before acting on a red run.
       - name: Run cargo audit (RustSec)
-        uses: rustsec/audit-check@v2.0.0
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0 (latest upstream; still node20)
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
