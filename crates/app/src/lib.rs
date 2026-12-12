@@ -381,6 +381,18 @@ pub struct App {
     /// small next to the note texts they replace.
     pub parsed_cache: HashMap<NoteId, (SystemTime, u64, ParsedNote)>,
     pub collapsed: HashSet<String>,
+    /// File-tree filter text. Persists across note opens (filtering
+    /// while clicking results); clears only via the × button / emptying
+    /// the input (and, when a vault-switch fn exists, there — TODO).
+    pub tree_filter: String,
+    /// Keyboard-focus flag for the file tree (inferred, mirrors the
+    /// search-focus pattern): set by tree row clicks, cleared by editor
+    /// activity / search focus / panel toggles. Gates tree arrow keys.
+    pub tree_focused: bool,
+    /// Keyboard selection in the file tree. Also revealed (set) whenever
+    /// a note is opened by any path; disappearing rows are repaired by
+    /// `resolve_selection` at move/normalize time.
+    pub tree_selected: Option<RowId>,
     pub status: String,
     // Editor.
     pub current_id: Option<String>,
@@ -509,6 +521,9 @@ pub enum Message {
     PaletteQuery(String),
     PaletteRun(Option<usize>),
     OpenFile(String),
+    /// Like OpenFile, but from a tree row click: also sets tree focus +
+    /// selection (OpenFile from backlinks/search reveals without focusing).
+    OpenTreeFile(String),
     /// Open a content-search hit's note and jump the editor cursor to
     /// the hit line (click on a Hit row; Enter delegates here too).
     OpenHit(SearchHit),
@@ -516,6 +531,14 @@ pub enum Message {
     /// (wikilink target or markdown dest_url) from `preview_view_linked`.
     OpenPreviewLink(String),
     ToggleFolder(String),
+    TreeFilterChanged(String),
+    /// Tree keyboard navigation (gated by `tree_keys_active` in update):
+    /// Up/Down/Home/End ride TreeMove deltas (extremes for Home/End),
+    /// Right expands/steps in, Left collapses/steps out, Enter activates.
+    TreeMove(i32),
+    TreeRight,
+    TreeLeft,
+    TreeActivate,
     OpenTag(String),
     BacklinkFilterChanged(String),
     CycleBacklinkSort,
@@ -721,6 +744,9 @@ pub fn new() -> App {
         daily_dates: HashSet::new(),
         parsed_cache: HashMap::new(),
         collapsed: HashSet::new(),
+        tree_filter: String::new(),
+        tree_focused: false,
+        tree_selected: None,
         status: seed_error.or(vault_error).unwrap_or_default(),
         current_id: None,
         content: text_editor::Content::new(),
@@ -1664,7 +1690,7 @@ fn filter_backlinks(
 
 /// Folder prefixes containing `id`, shallowest first:
 /// `"a/b/c.md"` -> `["a", "a/b"]`; a root file (`"Welcome.md"`) -> `[]`.
-/// Mirrors the folder-prefix construction in `tree_rows`; note ids are
+/// Mirrors the folder-prefix construction in `visible_rows`; note ids are
 /// file paths, so a trailing-slash id never occurs (the last segment is
 /// the file name and is not itself an ancestor).
 fn ancestor_paths(id: &str) -> Vec<String> {
@@ -2996,6 +3022,9 @@ fn open_note(app: &mut App, id: &str) -> bool {
                 app.backlink_filter.clear();
                 app.outgoing_filter.clear();
             }
+            // Reveal: any open path selects the file in the tree (focus
+            // flag is the caller's decision — tree clicks set it after).
+            app.tree_selected = Some(RowId::File(id.to_string()));
             // Auto-reveal: expand every folder containing the opened
             // file in the tree (selection row must be visible).
             for ancestor in ancestor_paths(id) {
@@ -3623,10 +3652,24 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
     }
     let mut task = Task::none();
     match message {
-        Message::ToggleShortcuts => app.show_shortcuts = !app.show_shortcuts,
-        Message::ToggleLeft => app.show_left = !app.show_left,
-        Message::ToggleZen => app.zen = !app.zen,
-        Message::ToggleRight => app.show_right = !app.show_right,
+        Message::ToggleShortcuts => {
+            app.show_shortcuts = !app.show_shortcuts;
+            if app.show_shortcuts {
+                app.tree_focused = false;
+            }
+        }
+        Message::ToggleLeft => {
+            app.show_left = !app.show_left;
+            app.tree_focused = false;
+        }
+        Message::ToggleZen => {
+            app.zen = !app.zen;
+            app.tree_focused = false;
+        }
+        Message::ToggleRight => {
+            app.show_right = !app.show_right;
+            app.tree_focused = false;
+        }
         Message::TogglePreview => {
             app.center = match app.center {
                 CenterMode::Editor => CenterMode::Preview,
@@ -3733,12 +3776,14 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::FocusSearch => {
+            app.tree_focused = false;
             app.search_focused = true;
             task = iced::widget::operation::focus(SEARCH_ID);
         }
         Message::ToggleFind => {
             app.find_open = !app.find_open;
             if app.find_open {
+                app.tree_focused = false;
                 // Opening may happen in any center mode; the jump (not
                 // the bar) is what switches to Editor mode.
                 app.find_index = 0;
@@ -3783,6 +3828,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if !app.find_open {
                 // Ctrl+H with the find bar closed opens BOTH bars
                 // (and focuses the replace input).
+                app.tree_focused = false;
                 app.find_open = true;
                 app.replace_open = true;
                 app.find_index = 0;
@@ -3792,6 +3838,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             } else {
                 app.replace_open = !app.replace_open;
                 if app.replace_open {
+                    app.tree_focused = false;
                     task = iced::widget::operation::focus(REPLACE_ID);
                 }
             }
@@ -3838,6 +3885,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::SearchChanged(query) => {
+            app.tree_focused = false;
             app.tag_filter = None;
             app.search_query = query;
             app.search_focused = true;
@@ -3852,6 +3900,13 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             } else if arrows_active(app.search_focused, !app.search_query.is_empty()) {
                 let count = app.search_results.len();
                 app.palette.move_up(count);
+            } else if tree_keys_active(app) {
+                // Tree keyboard navigation (wave4): the subscription
+                // emits MoveSearchUp/Down unconditionally for Up/Down;
+                // when the palette/switcher are not active but the tree
+                // is focused, the same keys browse the tree instead (the
+                // original tree-keyboard patch left Up/Down unwired).
+                apply_tree_move(app, -1);
             } else {
                 // The tracked flag may be stale after a mouse click into
                 // the search field (iced 0.14 emits no focus event): ask
@@ -3868,6 +3923,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             } else if arrows_active(app.search_focused, !app.search_query.is_empty()) {
                 let count = app.search_results.len();
                 app.palette.move_down(count);
+            } else if tree_keys_active(app) {
+                // See MoveSearchUp: tree-focused Up/Down browses the tree.
+                apply_tree_move(app, 1);
             } else {
                 task = iced::widget::operation::is_focused(SEARCH_ID)
                     .map(|focused| Message::SearchArrowQueried { focused, up: false });
@@ -3895,6 +3953,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::OpenSearchSelected => {
+            app.tree_focused = false;
             if app.search_results.is_empty() && !app.search_query.trim().is_empty() {
                 // Create-on-unmatched (gap analysis): sanitize the
                 // query into a fresh note name and create it.
@@ -3955,24 +4014,29 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 // topmost overlay below the shortcuts panel); otherwise
                 // the precedence below is unchanged.
                 close_palette(app);
+                app.tree_focused = false;
             } else if app.goto_open {
                 app.goto_open = false;
+                app.tree_focused = false;
                 task = iced::widget::operation::focus(EDITOR_ID);
             } else if app.replace_open {
                 // An open replace row consumes the first Escape
                 // (the find bar stays open underneath it).
                 app.replace_open = false;
+                app.tree_focused = false;
             } else if app.find_open {
                 // An open find bar consumes the first Escape; only
                 // then does Escape clear the switcher.
                 app.find_open = false;
                 app.find_matches.clear();
                 app.find_index = 0;
+                app.tree_focused = false;
             } else if app.zen && !search_active {
                 app.zen = false;
             } else if app.context_menu.is_some() {
                 app.context_menu = None;
             } else if app.search_focused || !app.search_query.is_empty() {
+                app.tree_focused = false;
                 clear_search(app);
                 // Escape while searching: hand keyboard focus back to the
                 // editor so typing continues in the note (A11Y.md R5).
@@ -3983,6 +4047,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if app.palette_open {
                 close_palette(app);
             } else {
+                app.tree_focused = false;
                 app.palette_open = true;
                 rebuild_palette_results(app);
                 task = iced::widget::operation::focus(PALETTE_ID);
@@ -4014,6 +4079,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             };
         }
         Message::OpenPreviewLink(target) => {
+            app.tree_focused = false;
             // Resolve against the current note (alias/heading/.md stripped,
             // path-then-unique-basename, per markdown-index `resolve`).
             // Centre mode is left unchanged: still in Preview, `open_note`
@@ -4032,22 +4098,72 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::OpenFile(id) => {
+            // Non-tree open (backlinks/outgoing/search rows): reveal the
+            // file in the tree via open_note, but do not focus the tree.
+            app.tree_focused = false;
             if open_note(app, &id) {
                 clear_search(app);
             }
         }
+        Message::OpenTreeFile(id) => {
+            app.tree_focused = true;
+            app.tree_selected = Some(RowId::File(id.clone()));
+            if open_note(app, &id) {
+                clear_search(app);
+                app.tree_focused = true;
+            }
+        }
         Message::OpenHit(hit) => {
+            app.tree_focused = false;
             let _ = open_hit(app, &hit);
         }
         Message::ToggleFolder(path) => {
+            app.tree_focused = true;
+            app.tree_selected = Some(RowId::Folder(path.clone()));
             if !app.collapsed.remove(&path) {
                 app.collapsed.insert(path);
             }
+            normalize_selection(app);
             // Tiny best-effort write per click; keeps the collapsed set
             // restorable exactly as left.
             persist_session(app);
         }
+        Message::TreeFilterChanged(query) => {
+            app.tree_filter = query;
+            // Stack handshake (deviates from TREE_FILTER.md's documented
+            // `tree_focused = true`): typing in a text input must not
+            // leave tree keys live — Left/Right/Home/End would move the
+            // filter caret AND the tree selection (caret moves emit no
+            // TreeFilterChanged, so unlike the editor race this would
+            // not self-clear). Mirror SearchChanged instead: editing
+            // text releases tree (and switcher) focus; clicking a
+            // filtered row (OpenTreeFile/ToggleFolder) re-focuses the
+            // tree, and navigation then follows the filtered rows.
+            app.tree_focused = false;
+            app.search_focused = false;
+        }
+        Message::TreeMove(delta) => {
+            if tree_keys_active(app) {
+                apply_tree_move(app, delta);
+            }
+        }
+        Message::TreeRight => {
+            if tree_keys_active(app) {
+                tree_right(app);
+            }
+        }
+        Message::TreeLeft => {
+            if tree_keys_active(app) {
+                tree_left(app);
+            }
+        }
+        Message::TreeActivate => {
+            if tree_keys_active(app) {
+                tree_activate(app);
+            }
+        }
         Message::OpenTag(tag) => {
+            app.tree_focused = false;
             app.tag_filter = Some(tag.clone());
             app.search_query = tag;
             app.search_focused = true;
@@ -4063,6 +4179,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.outgoing_filter = query;
         }
         Message::JumpToHeading(line_no) => {
+            app.tree_focused = false;
             // Approach (iced 0.14.0, docs.rs `widget::text_editor`):
             // `Content::move_to(&mut self, cursor: Cursor)` is the only
             // absolute-position API — "Moves the current cursor to
@@ -4092,6 +4209,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.tags_expanded = !app.tags_expanded;
         }
         Message::CreateNote => {
+            app.tree_focused = false;
             // Debounce rapid repeats: ignore silently within
             // CREATE_DEBOUNCE of the last accepted create (status and
             // the returned task -- none -- are unchanged).
@@ -4124,11 +4242,13 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if app.search_focused {
                 app.status = "finish search first (Esc) to open today's note".to_string();
             } else {
+                app.tree_focused = false;
                 let id = today_id();
                 open_or_create_daily(app, &id);
             }
         }
         Message::OpenDate(id) => {
+            app.tree_focused = false;
             if daily_date_of(&id).is_none() {
                 app.status = format!("not a daily-note date: {id}");
             } else {
@@ -4165,6 +4285,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                             }
                         }
                         reindex(app);
+                        // Keep the keyboard selection on the renamed file
+                        // (it would otherwise point at the stale old id).
+                        if app.tree_selected == Some(RowId::File(old.clone())) {
+                            app.tree_selected = Some(RowId::File(new_id.clone()));
+                        }
                         app.current_id = Some(new_id.clone());
                         app.backlink_filter.clear(); // current note changed (renamed)
                         app.outgoing_filter.clear(); // current note changed (renamed)
@@ -4197,6 +4322,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 match vault.delete(&id) {
                     Ok(()) => {
                         reindex(app);
+                        normalize_selection(app);
                         app.current_id = None;
                         app.backlink_filter.clear(); // current note changed (deleted)
                         app.outgoing_filter.clear(); // current note changed (deleted)
@@ -4231,6 +4357,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             // TextInput offers no focus/blur callbacks.
             if !matches!(action, text_editor::Action::Scroll { .. }) {
                 app.search_focused = false;
+                // Same inference for the tree (focus-tracking pattern):
+                // any non-Scroll editor activity releases tree focus.
+                // Before the no-current guard, so clicking the empty
+                // editor also clears.
+                app.tree_focused = false;
             }
             // No-current trap guard: with no note open, edit actions
             // are ignored entirely so dirty can never get stuck set
@@ -4278,6 +4409,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             } else if !app.search_focused {
                 // Don't steal the keyboard from the quick switcher while
                 // it is focused; once open, Ctrl+G toggles closed (above).
+                app.tree_focused = false;
                 app.goto_open = true;
                 app.goto_query = goto_prefill(app.content.cursor().position.line);
                 task = iced::widget::operation::focus(GOTO_ID);
@@ -4318,6 +4450,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.editor_mouse_pos = Some(pos);
         }
         Message::EditorContextMenuRequest => {
+            app.tree_focused = false;
             // Right-press carries no position in iced's MouseArea, so the
             // anchor is the most recent move position inside the editor.
             // A fresh right-click while open simply re-anchors here.
@@ -4749,9 +4882,22 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                     if named == Named::Enter && modifiers.shift() {
                         return Some(Message::FindPrev);
                     }
+                    // Tree keys emit unconditionally like the search arrows;
+                    // `tree_keys_active` gates them in update (palette /
+                    // find / replace / goto / shortcuts / context / search
+                    // block). Up/Down stay on MoveSearchUp/Down (palette
+                    // and switcher precedence, then the tree fallback, are
+                    // checked in those arms in update — see MoveSearchUp).
+                    // Ctrl chords never reach here (control block above
+                    // returns), so Ctrl+arrows/Home/End are unaffected.
                     return match named {
                         Named::ArrowUp => Some(Message::MoveSearchUp),
                         Named::ArrowDown => Some(Message::MoveSearchDown),
+                        Named::ArrowLeft => Some(Message::TreeLeft),
+                        Named::ArrowRight => Some(Message::TreeRight),
+                        Named::Enter => Some(Message::TreeActivate),
+                        Named::Home => Some(Message::TreeMove(i32::MIN)),
+                        Named::End => Some(Message::TreeMove(i32::MAX)),
                         Named::Escape => Some(Message::ClearSearch),
                         _ => None,
                     };
@@ -5107,11 +5253,86 @@ enum TreeRow {
     File { id: String, depth: usize },
 }
 
+/// Selection identity of a tree row (the keyboard selection survives
+/// re-renders and collapse changes by identity, not by index).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowId {
+    Folder(String),
+    File(String),
+}
+
+fn row_id(row: &TreeRow) -> RowId {
+    match row {
+        TreeRow::Folder { path, .. } => RowId::Folder(path.clone()),
+        TreeRow::File { id, .. } => RowId::File(id.clone()),
+    }
+}
+
+fn row_key(id: &RowId) -> &str {
+    match id {
+        RowId::Folder(path) | RowId::File(path) => path,
+    }
+}
+
+/// Parent row of a tree identity: a file's parent folder, a folder's
+/// parent folder; None at the top level.
+fn parent_row(id: &RowId) -> Option<RowId> {
+    row_key(id)
+        .rfind('/')
+        .map(|i| RowId::Folder(row_key(id)[..i].to_string()))
+}
+
+/// Does `id` match the tree-filter query? Trimmed, Unicode-lowercased
+/// substring match on the full id path (the file stem is part of the
+/// path, so one check covers both). Empty/whitespace query matches all.
+fn file_matches(id: &str, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    q.is_empty() || id.to_lowercase().contains(&q)
+}
+
+/// Ids visible under a tree-filter query: every matching file plus its
+/// ancestor folder paths (top-down, deduped, input order preserved for
+/// files). Ancestors are folder pseudo-ids, not files — the renderer
+/// re-derives Folder rows from the matching files (see `left_sidebar`),
+/// so this list is the semantic "visible set" other consumers (e.g.
+/// tree-keyboard navigation) can share. Empty query = all files.
+fn filter_visible_ids(files: &[String], query: &str) -> Vec<String> {
+    if query.trim().is_empty() {
+        return files.to_vec();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for id in files {
+        if !file_matches(id, query) {
+            continue;
+        }
+        let segments: Vec<&str> = id.split('/').collect();
+        let mut prefix = String::new();
+        for segment in &segments[..segments.len().saturating_sub(1)] {
+            prefix = if prefix.is_empty() {
+                segment.to_string()
+            } else {
+                format!("{prefix}/{segment}")
+            };
+            if seen.insert(prefix.clone()) {
+                out.push(prefix.clone());
+            }
+        }
+        if seen.insert(id.clone()) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
 /// Flatten sorted ids into folder/file rows honoring collapsed folders.
-fn tree_rows(app: &App) -> Vec<TreeRow> {
+/// Pure extraction of the former `tree_rows` body (the single flattening
+/// definition shared by rendering and, in the stacked tree-keyboard
+/// commit, keyboard navigation).
+fn visible_rows(files: &[String], collapsed: &HashSet<String>) -> Vec<TreeRow> {
     let mut rows: Vec<TreeRow> = Vec::new();
     let mut seen_folders: HashSet<String> = HashSet::new();
-    for id in &app.files {
+    for id in files {
         let segments: Vec<&str> = id.split('/').collect();
         let mut prefix = String::new();
         let mut skip = false;
@@ -5130,7 +5351,7 @@ fn tree_rows(app: &App) -> Vec<TreeRow> {
                     depth,
                 });
             }
-            if app.collapsed.contains(&prefix) {
+            if collapsed.contains(&prefix) {
                 skip = true;
                 break;
             }
@@ -5143,6 +5364,249 @@ fn tree_rows(app: &App) -> Vec<TreeRow> {
         }
     }
     rows
+}
+
+/// Is a tree-filter query active (non-empty after trim)? Shared by
+/// rendering and keyboard navigation so both agree on "filtering".
+fn tree_filtering(app: &App) -> bool {
+    !app.tree_filter.trim().is_empty()
+}
+
+/// Rows actually displayed in the sidebar (and, stacked, the rows
+/// keyboard navigation walks): with an active filter, the matching
+/// files flattened with an empty collapsed set (ancestor folders
+/// expand, stored `collapsed` untouched); without one, `visible_rows`
+/// over all files honoring `collapsed`. Pure core of
+/// `displayed_tree_rows` (factored for tests).
+fn displayed_rows(
+    files: &[String],
+    collapsed: &HashSet<String>,
+    query: &str,
+) -> Vec<TreeRow> {
+    if query.trim().is_empty() {
+        visible_rows(files, collapsed)
+    } else {
+        let visible = filter_visible_ids(files, query);
+        let file_set: HashSet<&str> = files.iter().map(|s| s.as_str()).collect();
+        let subset: Vec<String> = visible
+            .into_iter()
+            .filter(|id| file_set.contains(id.as_str()))
+            .collect();
+        visible_rows(&subset, &HashSet::new())
+    }
+}
+
+fn tree_rows(app: &App) -> Vec<TreeRow> {
+    visible_rows(&app.files, &app.collapsed)
+}
+
+/// Displayed rows for an `App` (see `displayed_rows`): the historical
+/// `tree_rows` wrapper when unfiltered, the pure filtered flattening
+/// when a filter is active. `left_sidebar` renders through this helper
+/// and keyboard navigation (`current_visible_ids`) uses it too, so
+/// both always see identical rows.
+fn displayed_tree_rows(app: &App) -> Vec<TreeRow> {
+    if tree_filtering(app) {
+        displayed_rows(&app.files, &app.collapsed, &app.tree_filter)
+    } else {
+        tree_rows(app)
+    }
+}
+
+/// Repair a wanted selection against the currently visible rows: exact
+/// match wins; otherwise the nearest visible ancestor (selected file or
+/// folder inside a collapsed folder lands on that folder); otherwise the
+/// last row sorting before the wanted key; otherwise the first row.
+fn resolve_selection(rows: &[RowId], wanted: &RowId) -> Option<RowId> {
+    if rows.contains(wanted) {
+        return Some(wanted.clone());
+    }
+    let mut ancestor = parent_row(wanted);
+    while let Some(candidate) = ancestor {
+        if rows.contains(&candidate) {
+            return Some(candidate);
+        }
+        ancestor = parent_row(&candidate);
+    }
+    let key = row_key(wanted);
+    rows.iter()
+        .filter(|r| row_key(r) < key)
+        .max_by_key(|r| row_key(r))
+        .cloned()
+        .or_else(|| rows.first().cloned())
+}
+
+/// Move a selection by `delta` rows over the visible rows, **clamped** at
+/// both ends (no wrap). A disappeared current selection is first repaired
+/// via `resolve_selection`. From None: positive delta selects the first
+/// row, negative the last (delta 0 counts as positive).
+fn move_selection(rows: &[RowId], current: Option<&RowId>, delta: i32) -> Option<RowId> {
+    if rows.is_empty() {
+        return None;
+    }
+    let Some(current) = current else {
+        return if delta < 0 {
+            rows.last().cloned()
+        } else {
+            rows.first().cloned()
+        };
+    };
+    let resolved = resolve_selection(rows, current)?;
+    let idx = rows.iter().position(|r| r == &resolved)?;
+    let target = (idx as i64 + delta as i64).clamp(0, rows.len() as i64 - 1);
+    rows.get(target as usize).cloned()
+}
+
+/// Visible row identities for keyboard navigation. Stacked semantics:
+/// navigation follows the **displayed** (filtered, when a tree filter
+/// is active) rows — the same rows `left_sidebar` renders — so the
+/// selection can never land on a row the user cannot see, and a
+/// selection disappearing under a new filter is repaired against the
+/// filtered rows by `resolve_selection`/`normalize_selection`.
+fn current_visible_ids(app: &App) -> Vec<RowId> {
+    displayed_tree_rows(app).iter().map(row_id).collect()
+}
+
+/// Pure core of `tree_keys_active` (factored for tests, like
+/// `arrows_active`): tree keys are live only while the tree is the
+/// inferred keyboard focus AND no other keyboard consumer is active —
+/// the quick switcher (search_focused), the goto bar, the shortcuts
+/// overlay, the editor context menu, zen mode (sidebar hidden), a
+/// hidden left panel, or (stacked onto current main) the Ctrl+P
+/// command palette, the find bar, or its replace row (Esc-ladder
+/// steps above find; `replace_open` implies `find_open` today, both
+/// are gated explicitly so the gate stays correct if that changes).
+#[allow(clippy::too_many_arguments)]
+fn tree_keys_gate(
+    tree_focused: bool,
+    search_focused: bool,
+    show_left: bool,
+    zen: bool,
+    goto_open: bool,
+    show_shortcuts: bool,
+    context_open: bool,
+    palette_open: bool,
+    replace_open: bool,
+    find_open: bool,
+) -> bool {
+    tree_focused
+        && !search_focused
+        && show_left
+        && !zen
+        && !goto_open
+        && !show_shortcuts
+        && !context_open
+        && !palette_open
+        && !replace_open
+        && !find_open
+}
+
+/// Gate for tree keys. Single place to extend when new overlays land
+/// (they should add their `!overlay_open` here): subscription emits
+/// unconditionally (existing pattern), update gates.
+fn tree_keys_active(app: &App) -> bool {
+    tree_keys_gate(
+        app.tree_focused,
+        app.search_focused,
+        app.show_left,
+        app.zen,
+        app.goto_open,
+        app.show_shortcuts,
+        app.context_menu.is_some(),
+        app.palette_open,
+        app.replace_open,
+        app.find_open,
+    )
+}
+
+/// Apply a TreeMove delta to the stored selection (caller gates).
+fn apply_tree_move(app: &mut App, delta: i32) {
+    let rows = current_visible_ids(app);
+    if let Some(sel) = move_selection(&rows, app.tree_selected.as_ref(), delta) {
+        app.tree_selected = Some(sel);
+    }
+}
+
+/// Re-resolve the stored selection against current visibility (repairs
+/// selections whose row disappeared, e.g. deleted/collapsed descendants).
+fn normalize_selection(app: &mut App) {
+    if let Some(wanted) = app.tree_selected.clone() {
+        let rows = current_visible_ids(app);
+        app.tree_selected = resolve_selection(&rows, &wanted);
+    }
+}
+
+fn tree_right(app: &mut App) {
+    let Some(sel) = app.tree_selected.clone() else {
+        return;
+    };
+    match &sel {
+        RowId::Folder(path) => {
+            // While filtering, folders render expanded regardless of
+            // the stored collapsed set: Right steps into the first
+            // displayed child instead of first un-collapsing storage
+            // (which would be a visible no-op).
+            if !tree_filtering(app) && app.collapsed.contains(path) {
+                app.collapsed.remove(path);
+                normalize_selection(app);
+            } else if let Some(row) = current_visible_ids(app)
+                .windows(2)
+                .find(|w| w[0] == sel && row_key(&w[1]).starts_with(&format!("{path}/")))
+                .map(|w| w[1].clone())
+            {
+                // Open folder: step into its first visible child row.
+                app.tree_selected = Some(row);
+            }
+        }
+        RowId::File(_) => {}
+    }
+}
+
+fn tree_left(app: &mut App) {
+    let Some(sel) = app.tree_selected.clone() else {
+        return;
+    };
+    match &sel {
+        // While filtering the folder renders expanded, so Left steps
+        // out to the parent instead of storing a collapse that would
+        // not change the displayed rows.
+        RowId::Folder(path) if !tree_filtering(app) && !app.collapsed.contains(path) => {
+            app.collapsed.insert(path.clone());
+            normalize_selection(app);
+        }
+        _ => {
+            if let Some(parent) = parent_row(&sel) {
+                app.tree_selected = Some(parent);
+                normalize_selection(app);
+            }
+        }
+    }
+}
+
+fn tree_activate(app: &mut App) {
+    let Some(sel) = app.tree_selected.clone() else {
+        return;
+    };
+    match sel {
+        RowId::File(id) => {
+            if open_note(app, &id) {
+                clear_search(app);
+                // Keyboard flow continues in the tree (editor clicks and
+                // caret keys clear this via EditorAction inference).
+                app.tree_focused = true;
+            }
+        }
+        RowId::Folder(path) => {
+            // While filtering the folder is already displayed expanded;
+            // toggling stored collapse would be a visible no-op, so
+            // Enter leaves the stored set untouched (mouse ToggleFolder
+            // clicks keep their stored-toggle semantics).
+            if !tree_filtering(app) && !app.collapsed.remove(&path) {
+                app.collapsed.insert(path);
+            }
+            normalize_selection(app);
+        }
+    }
 }
 
 /// Calendar mini-view for the left sidebar, below the file tree:
@@ -5250,11 +5714,29 @@ fn tags_sidebar_view(app: &App) -> Element<'_, Message> {
 }
 
 fn left_sidebar(app: &App) -> Element<'_, Message> {
+    // Tree filter: while the query is non-empty the collapsed set is
+    // ignored for rendering (matches plus their ancestor folders show;
+    // clearing the query restores collapsed behavior exactly — the
+    // stored set is never mutated by filtering itself. Folder toggles
+    // made while filtering do update `collapsed`, applied on clear).
+    let filtering = tree_filtering(app);
+    let rows = displayed_tree_rows(app);
+    let match_count = if filtering {
+        rows.iter()
+            .filter(|r| matches!(r, TreeRow::File { .. }))
+            .count()
+    } else {
+        0
+    };
+
     let mut files_col = column![].spacing(SPACE_4).padding([SPACE_8, SPACE_12]);
-    for row in tree_rows(app) {
+    if filtering && match_count == 0 {
+        files_col = files_col.push(text("No files match").size(13).color(TEXT_MUTED));
+    }
+    for row in rows {
         match row {
             TreeRow::Folder { path, depth } => {
-                let chevron = if app.collapsed.contains(&path) {
+                let chevron = if !filtering && app.collapsed.contains(&path) {
                     ICON_CHEVRON_RIGHT
                 } else {
                     ICON_CHEVRON_DOWN
@@ -5262,6 +5744,8 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                 // Indent string unchanged; the "v"/">" characters are
                 // replaced by the chevron icon.
                 let label = format!("{}{}", "  ".repeat(depth), file_label(&path));
+                let selected =
+                    app.tree_selected.as_ref() == Some(&RowId::Folder(path.clone()));
                 files_col = files_col.push(
                     button(
                         row![
@@ -5273,13 +5757,18 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                         .spacing(SPACE_4),
                     )
                     .width(Fill)
-                    .style(theme::nav_button_style(false))
+                    .style(theme::nav_button_style(selected))
                     .padding([SPACE_4, SPACE_8])
                     .on_press(Message::ToggleFolder(path)),
                 );
             }
             TreeRow::File { id, depth } => {
-                let selected = app.current_id.as_deref() == Some(id.as_str());
+                // Open-note highlight and keyboard selection share the
+                // accent bar/tint below (MVP: indistinguishable, by
+                // design — the theme-design row keeps its fill style
+                // false and shows selection via the bar).
+                let selected = app.current_id.as_deref() == Some(id.as_str())
+                    || app.tree_selected.as_ref() == Some(&RowId::File(id.clone()));
                 let label = format!("{}{}", "  ".repeat(depth), file_label(&id));
                 let tint = if selected { TEXT_PRIMARY } else { TEXT_MUTED };
                 // Selected file row only: 3px accent bar instead of
@@ -5306,7 +5795,7 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                     .width(Fill)
                     .style(theme::nav_button_style(false))
                     .padding([SPACE_4, SPACE_8])
-                    .on_press(Message::OpenFile(id)),
+                    .on_press(Message::OpenTreeFile(id)),
                 );
             }
         }
@@ -5370,6 +5859,29 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
         }
         parts = parts.push(dropdown);
     }
+
+    // Tree filter input (+ clear × and match count while filtering).
+    // Typing goes to this widget by focus; TreeFilterChanged releases
+    // tree/switcher focus (see that arm) — clicking a filtered row
+    // re-focuses the tree for keyboard navigation over these rows.
+    let mut filter_row = row![
+        text_input("Filter files…", &app.tree_filter)
+            .style(theme::search_style)
+            .padding([SPACE_4, SPACE_8])
+            .width(Fill)
+            .on_input(Message::TreeFilterChanged),
+    ]
+    .spacing(SPACE_8);
+    if !app.tree_filter.is_empty() {
+        filter_row = filter_row.push(ghost_button(
+            "×",
+            false,
+            Some(Message::TreeFilterChanged(String::new())),
+        ));
+        filter_row = filter_row
+            .push(text(format!("{match_count} matches")).size(12).color(TEXT_MUTED));
+    }
+    parts = parts.push(filter_row.padding([0.0, SPACE_12]));
 
     let has_current = app.current_id.is_some();
     parts = parts
@@ -8412,6 +8924,354 @@ mod tests {
             word_goal_label(650, Some(500)),
             "650 / 500 words · goal reached"
         );
+    }
+
+    // -- tree filter (consolidated into single mod tests) -------------------
+
+    #[test]
+    fn file_matches_stem_folder_case_and_unicode() {
+        assert!(file_matches("People/Ada.md", "ada"));
+        assert!(file_matches("Projects/Rustanium.md", "projects/"));
+        assert!(file_matches("People/Ada.md", "ADA"));
+        assert!(file_matches("Заметки/Пример.md", "ПРИМЕР"));
+        assert!(file_matches("Home.md", ""));
+        assert!(file_matches("Home.md", "   "));
+        assert!(!file_matches("People/Ada.md", "grace"));
+    }
+
+    #[test]
+    fn filter_visible_ids_empty_query_is_all() {
+        let files = vec!["Home.md".to_string(), "People/Ada.md".to_string()];
+        assert_eq!(filter_visible_ids(&files, ""), files);
+        assert_eq!(filter_visible_ids(&files, "   "), files);
+    }
+
+    #[test]
+    fn filter_visible_ids_includes_ancestors_once() {
+        let files = vec![
+            "Home.md".to_string(),
+            "People/Ada.md".to_string(),
+            "People/Grace.md".to_string(),
+            "Projects/Rustanium.md".to_string(),
+        ];
+        assert_eq!(
+            filter_visible_ids(&files, "ada"),
+            vec!["People".to_string(), "People/Ada.md".to_string()]
+        );
+        assert_eq!(
+            filter_visible_ids(&files, "people/"),
+            vec![
+                "People".to_string(),
+                "People/Ada.md".to_string(),
+                "People/Grace.md".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn filter_visible_ids_no_match_and_root_match() {
+        let files = vec!["Home.md".to_string(), "a/b/c.md".to_string()];
+        assert!(filter_visible_ids(&files, "zzzqqq").is_empty());
+        assert_eq!(
+            filter_visible_ids(&files, "home"),
+            vec!["Home.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn visible_rows_filtered_expands_match_ancestors() {
+        // Render-layer composition used by left_sidebar: match subset
+        // flattened with an empty collapsed set emits ancestor folders.
+        let files = vec![
+            "a/b/deep/c.md".to_string(),
+            "a/b/other.md".to_string(),
+            "z.md".to_string(),
+        ];
+        let visible = filter_visible_ids(&files, "deep");
+        let subset: Vec<String> = visible
+            .into_iter()
+            .filter(|id| files.contains(id))
+            .collect();
+        assert_eq!(subset, vec!["a/b/deep/c.md".to_string()]);
+        let rows = visible_rows(&subset, &HashSet::new());
+        assert!(rows
+            .iter()
+            .any(|r| matches!(r, TreeRow::Folder { path, depth: 0 } if path == "a")));
+        assert!(rows
+            .iter()
+            .any(|r| matches!(r, TreeRow::Folder { path, depth: 1 } if path == "a/b")));
+        assert!(rows
+            .iter()
+            .any(|r| matches!(r, TreeRow::File { id, depth: 2 } if id == "a/b/deep/c.md")));
+    }
+
+    // -- tree keyboard navigation (consolidated into single mod tests) --
+    // Pure helpers only; update/subscription wiring needs a GUI+vault
+    // (manual QA). Helper names are tree_-prefixed to avoid colliding
+    // with the other consolidated sections above.
+
+    fn tree_fixture_files() -> Vec<String> {
+        ["a.md", "folder/b.md", "folder/deep/c.md", "z.md"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    fn tree_row_ids_of(rows: &[TreeRow]) -> Vec<RowId> {
+        rows.iter().map(row_id).collect()
+    }
+
+    fn tree_three_rows() -> Vec<RowId> {
+        vec![
+            RowId::File("a.md".to_string()),
+            RowId::Folder("folder".to_string()),
+            RowId::File("z.md".to_string()),
+        ]
+    }
+
+    #[test]
+    fn tree_visible_rows_order_mirrors_rendering() {
+        // Globally sorted files; folder rows interleaved by first
+        // encounter (NOT folders-first), depths = segment nesting.
+        let rows = visible_rows(&tree_fixture_files(), &HashSet::new());
+        assert_eq!(
+            tree_row_ids_of(&rows),
+            [
+                RowId::File("a.md".to_string()),
+                RowId::Folder("folder".to_string()),
+                RowId::File("folder/b.md".to_string()),
+                RowId::Folder("folder/deep".to_string()),
+                RowId::File("folder/deep/c.md".to_string()),
+                RowId::File("z.md".to_string()),
+            ]
+        );
+        let depths: Vec<usize> = rows
+            .iter()
+            .map(|r| match r {
+                TreeRow::Folder { depth, .. } | TreeRow::File { depth, .. } => *depth,
+            })
+            .collect();
+        assert_eq!(depths, [0, 0, 1, 1, 2, 0]);
+    }
+
+    #[test]
+    fn tree_visible_rows_collapsed_hides_descendants() {
+        let collapsed: HashSet<String> = ["folder".to_string()].into_iter().collect();
+        let rows = visible_rows(&tree_fixture_files(), &collapsed);
+        assert_eq!(
+            tree_row_ids_of(&rows),
+            [
+                RowId::File("a.md".to_string()),
+                RowId::Folder("folder".to_string()),
+                RowId::File("z.md".to_string()),
+            ]
+        );
+
+        let collapsed: HashSet<String> = ["folder/deep".to_string()].into_iter().collect();
+        let rows = visible_rows(&tree_fixture_files(), &collapsed);
+        assert_eq!(
+            tree_row_ids_of(&rows),
+            [
+                RowId::File("a.md".to_string()),
+                RowId::Folder("folder".to_string()),
+                RowId::File("folder/b.md".to_string()),
+                RowId::Folder("folder/deep".to_string()),
+                RowId::File("z.md".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_move_clamps_at_ends_without_wrapping() {
+        let rows = tree_three_rows();
+        assert_eq!(
+            move_selection(&rows, Some(&RowId::File("a.md".into())), -1),
+            Some(RowId::File("a.md".into()))
+        );
+        assert_eq!(
+            move_selection(&rows, Some(&RowId::File("z.md".into())), 1),
+            Some(RowId::File("z.md".into()))
+        );
+        assert_eq!(
+            move_selection(&rows, Some(&RowId::Folder("folder".into())), 1),
+            Some(RowId::File("z.md".into()))
+        );
+        // Extreme deltas (Home/End encoding) clamp to first/last.
+        assert_eq!(
+            move_selection(&rows, Some(&RowId::Folder("folder".into())), i32::MIN),
+            Some(RowId::File("a.md".into()))
+        );
+        assert_eq!(
+            move_selection(&rows, Some(&RowId::Folder("folder".into())), i32::MAX),
+            Some(RowId::File("z.md".into()))
+        );
+    }
+
+    #[test]
+    fn tree_move_from_none_selects_by_direction() {
+        let rows = tree_three_rows();
+        assert_eq!(move_selection(&rows, None, 1), Some(rows[0].clone()));
+        assert_eq!(move_selection(&rows, None, 0), Some(rows[0].clone()));
+        assert_eq!(move_selection(&rows, None, -1), Some(rows[2].clone()));
+    }
+
+    #[test]
+    fn tree_move_empty_and_single_row() {
+        assert_eq!(move_selection(&[], None, 1), None);
+        assert_eq!(
+            move_selection(&[], Some(&RowId::File("a.md".into())), 1),
+            None
+        );
+        let one = vec![RowId::File("only.md".to_string())];
+        assert_eq!(
+            move_selection(&one, Some(&RowId::File("only.md".into())), 1),
+            Some(RowId::File("only.md".into()))
+        );
+    }
+
+    #[test]
+    fn tree_parent_row_walks_up_folders() {
+        assert_eq!(
+            parent_row(&RowId::File("a/b/c.md".into())),
+            Some(RowId::Folder("a/b".into()))
+        );
+        assert_eq!(
+            parent_row(&RowId::Folder("a/b".into())),
+            Some(RowId::Folder("a".into()))
+        );
+        assert_eq!(parent_row(&RowId::File("top.md".into())), None);
+        assert_eq!(parent_row(&RowId::Folder("top".into())), None);
+    }
+
+    #[test]
+    fn tree_resolve_selection_exact_ancestor_and_preceding() {
+        let rows = tree_three_rows();
+        // Exact match wins.
+        assert_eq!(
+            resolve_selection(&rows, &RowId::Folder("folder".into())),
+            Some(RowId::Folder("folder".into()))
+        );
+        // Inside a collapsed folder: nearest visible ancestor.
+        assert_eq!(
+            resolve_selection(&rows, &RowId::File("folder/deep/c.md".into())),
+            Some(RowId::Folder("folder".into()))
+        );
+        // No ancestor present: last row sorting before the wanted key.
+        let flat = vec![
+            RowId::File("a.md".to_string()),
+            RowId::File("z.md".to_string()),
+        ];
+        assert_eq!(
+            resolve_selection(&flat, &RowId::File("m.md".into())),
+            Some(RowId::File("a.md".into()))
+        );
+        // Before every row: falls back to the first row. Empty: None.
+        assert_eq!(
+            resolve_selection(&flat, &RowId::File("0.md".into())),
+            Some(RowId::File("a.md".into()))
+        );
+        assert_eq!(resolve_selection(&[], &RowId::File("a.md".into())), None);
+    }
+
+    #[test]
+    fn tree_move_with_disappeared_selection_resolves_then_moves() {
+        // Selection was a file inside "folder", which is now collapsed:
+        // resolve lands on the folder row, then +1 steps past it.
+        let rows = tree_three_rows();
+        assert_eq!(
+            move_selection(&rows, Some(&RowId::File("folder/b.md".into())), 1),
+            Some(RowId::File("z.md".into()))
+        );
+        assert_eq!(
+            move_selection(&rows, Some(&RowId::File("folder/b.md".into())), -1),
+            Some(RowId::File("a.md".into()))
+        );
+    }
+
+    #[test]
+    fn tree_keys_gate_blocks_other_keyboard_consumers() {
+        // (tree_focused, search_focused, show_left, zen, goto_open,
+        //  show_shortcuts, context_open, palette_open, replace_open,
+        //  find_open)
+        assert!(tree_keys_gate(true, false, true, false, false, false, false, false, false, false));
+        // Not tree-focused, or left panel hidden: inert.
+        assert!(!tree_keys_gate(false, false, true, false, false, false, false, false, false, false));
+        assert!(!tree_keys_gate(true, false, false, false, false, false, false, false, false, false));
+        // Each competing keyboard consumer blocks the tree.
+        assert!(!tree_keys_gate(true, true, true, false, false, false, false, false, false, false));
+        assert!(!tree_keys_gate(true, false, true, true, false, false, false, false, false, false));
+        assert!(!tree_keys_gate(true, false, true, false, true, false, false, false, false, false));
+        assert!(!tree_keys_gate(true, false, true, false, false, true, false, false, false, false));
+        assert!(!tree_keys_gate(true, false, true, false, false, false, true, false, false, false));
+        // Stacked onto current main: Ctrl+P palette, replace row and
+        // find bar are Esc-ladder keyboard consumers too.
+        assert!(!tree_keys_gate(true, false, true, false, false, false, false, true, false, false));
+        assert!(!tree_keys_gate(true, false, true, false, false, false, false, false, true, false));
+        assert!(!tree_keys_gate(true, false, true, false, false, false, false, false, false, true));
+    }
+
+    // -- tree stack: keyboard navigation follows filtered rows ----------
+    #[test]
+    fn tree_navigation_follows_filtered_rows() {
+        let files = tree_fixture_files();
+        // Stored collapsed hides "folder" descendants unfiltered…
+        let collapsed: HashSet<String> = ["folder".to_string()].into_iter().collect();
+        let plain = tree_row_ids_of(&displayed_rows(&files, &collapsed, ""));
+        assert_eq!(
+            plain,
+            [
+                RowId::File("a.md".to_string()),
+                RowId::Folder("folder".to_string()),
+                RowId::File("z.md".to_string()),
+            ]
+        );
+        // …but an active filter displays (and navigates) only matches
+        // plus ancestors, ignoring the stored collapsed set.
+        let filtered =
+            tree_row_ids_of(&displayed_rows(&files, &collapsed, "deep"));
+        assert_eq!(
+            filtered,
+            [
+                RowId::Folder("folder".to_string()),
+                RowId::Folder("folder/deep".to_string()),
+                RowId::File("folder/deep/c.md".to_string()),
+            ]
+        );
+        // Down from the first filtered row steps within the filter…
+        assert_eq!(
+            move_selection(
+                &filtered,
+                Some(&RowId::Folder("folder".to_string())),
+                1
+            ),
+            Some(RowId::Folder("folder/deep".to_string()))
+        );
+        // …clamps at the last filtered row…
+        assert_eq!(
+            move_selection(
+                &filtered,
+                Some(&RowId::File("folder/deep/c.md".to_string())),
+                1
+            ),
+            Some(RowId::File("folder/deep/c.md".to_string()))
+        );
+        // …and a selection filtered out by the new query resolves to
+        // its nearest displayed ancestor, then moves from there.
+        assert_eq!(
+            resolve_selection(&filtered, &RowId::File("folder/b.md".to_string())),
+            Some(RowId::Folder("folder".to_string()))
+        );
+        assert_eq!(
+            move_selection(
+                &filtered,
+                Some(&RowId::File("folder/b.md".to_string())),
+                1
+            ),
+            Some(RowId::Folder("folder/deep".to_string()))
+        );
+        // No matches: no navigable rows.
+        assert!(displayed_rows(&files, &collapsed, "zzzqqq").is_empty());
+        assert_eq!(move_selection(&[], None, 1), None);
     }
 }
 
