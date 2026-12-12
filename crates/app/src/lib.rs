@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -513,12 +513,23 @@ pub fn new() -> App {
     };
 
     reindex(&mut app);
-    // Restore collapsed folders from the session (only folders that
-    // still exist in this vault), then prefer the session's open note
-    // when it belongs to this vault and still exists; otherwise keep
-    // the existing default-open behaviour (Welcome, else first file).
-    app.collapsed = restored_collapsed(&session.collapsed, &app.files);
-    let session_note = if same_vault_path(session.vault.as_deref(), &app.vault_path) {
+    // Restore session state ONLY when the session belongs to this vault
+    // (session_applies: a vault path is present and denotes the resolved
+    // vault). Previously collapsed folders were restored ungated — only
+    // intersected with folders in the current vault — so e.g.
+    // `collapsed=Meetings` leaked onto a fresh copy of a vault at a
+    // different absolute path (qa-live3). The note was already gated.
+    // When the gate passes: collapsed folders are intersected with
+    // folders that still exist in this vault, and the session's open
+    // note is preferred only when it still exists in the scan;
+    // otherwise keep the existing default-open behaviour below
+    // (Welcome, else first file) untouched.
+    let session_applies = session_applies(session.vault.as_deref(), &app.vault_path);
+    if session_applies {
+        let saved_collapsed: HashSet<String> = session.collapsed.iter().cloned().collect();
+        app.collapsed = apply_collapsed_restore(&saved_collapsed, &app.files);
+    }
+    let session_note = if session_applies {
         session
             .note
             .clone()
@@ -726,21 +737,44 @@ fn persist_session(app: &App) {
     }
 }
 
-/// Whether the session vault path and the resolved vault path denote the
-/// same directory: canonicalize both (resolves symlinks/`..`), falling
-/// back to absolutizing against the CWD when canonicalize fails.
-fn same_vault_path(session_vault: Option<&Path>, resolved: &Path) -> bool {
-    fn absolutize(p: &Path) -> PathBuf {
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            env::current_dir()
-                .map(|c| c.join(p))
-                .unwrap_or_else(|_| p.to_path_buf())
+/// Absolute, lexically normalized form of `p` (no filesystem access):
+/// absolutize against the CWD when relative, then resolve `.`/`..`
+/// components lexically (`..` pops the previous normal component and
+/// clamps at the root; trailing slashes/redundant separators vanish via
+/// `components`). Component equality is exact, so on Linux this is
+/// case-sensitive. Used only as the fallback when `canonicalize` fails
+/// (e.g. a vault path that does not exist), where symlink resolution is
+/// impossible anyway.
+fn lexical_absolute(p: &Path) -> PathBuf {
+    let absolute = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        env::current_dir()
+            .map(|c| c.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    let mut out = PathBuf::new();
+    for comp in absolute.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => out.push(name),
         }
     }
+    out
+}
+
+/// Whether the session vault path and the resolved vault path denote the
+/// same directory: canonicalize both (resolves symlinks/`..`), falling
+/// back to [`lexical_absolute`] when canonicalize fails. A missing
+/// session vault (`None`) never matches.
+fn same_vault_path(session_vault: Option<&Path>, resolved: &Path) -> bool {
     fn canon(p: &Path) -> PathBuf {
-        std::fs::canonicalize(p).unwrap_or_else(|_| absolutize(p))
+        std::fs::canonicalize(p).unwrap_or_else(|_| lexical_absolute(p))
     }
     match session_vault {
         Some(sv) => canon(sv) == canon(resolved),
@@ -748,19 +782,30 @@ fn same_vault_path(session_vault: Option<&Path>, resolved: &Path) -> bool {
     }
 }
 
-/// Session collapsed folders intersected with folders that still exist
-/// (every parent prefix of a current file id).
-fn restored_collapsed(session_collapsed: &[String], files: &[String]) -> HashSet<String> {
+/// The same-vault gate for session restore: the saved session applies
+/// only when it recorded a vault path AND that path denotes the vault
+/// resolved for this launch. Vault-path *selection* (`choose_vault`:
+/// explicit > session > default) is unaffected — this gates only
+/// whether the saved note/collapsed state may be applied to it.
+fn session_applies(session_vault: Option<&Path>, resolved: &Path) -> bool {
+    same_vault_path(session_vault, resolved)
+}
+
+/// Saved collapsed folders intersected with folders that still exist in
+/// the current scan: the folder set is every ancestor path of a scanned
+/// note id (`"a/b/c.md"` contributes `"a"` and `"a/b"`; a root-level
+/// file contributes none, so it cannot keep/create a phantom folder).
+/// Pure: no filesystem access. Callers must apply the same-vault gate
+/// ([`session_applies`]) first — intersection alone happily keeps a
+/// same-named folder from a *different* vault.
+fn apply_collapsed_restore(saved: &HashSet<String>, scan_ids: &[NoteId]) -> HashSet<String> {
     let mut folders: HashSet<String> = HashSet::new();
-    for id in files {
-        let parts: Vec<&str> = id.split('/').collect();
-        if parts.len() > 1 {
-            for i in 1..parts.len() {
-                folders.insert(parts[..i].join("/"));
-            }
+    for id in scan_ids {
+        for ancestor in ancestor_paths(id) {
+            folders.insert(ancestor);
         }
     }
-    session_collapsed
+    saved
         .iter()
         .filter(|c| folders.contains(*c))
         .cloned()
@@ -4935,6 +4980,116 @@ mod tests {
         assert_eq!(choose_vault(None, Some(session.clone()), default.clone()), session);
         // Default is the fallback.
         assert_eq!(choose_vault(None, None, default.clone()), default);
+    }
+
+    // -- session same-vault gating ---------------------------------------
+    //
+    // Nonexistent paths on purpose: `canonicalize` fails, so these
+    // exercise the `lexical_absolute` fallback with no filesystem
+    // access (and no tempdir cleanup, per the existing pure-test style
+    // in this module). The shared nonexistent prefix keeps
+    // canonicalize failing on any machine.
+
+    #[test]
+    fn session_gate_applies_requires_present_same_vault() {
+        let resolved = Path::new("/rustanium-gating-nonexistent/vault");
+        // No recorded vault: never applies.
+        assert!(!session_applies(None, resolved));
+        // Same vault: applies.
+        assert!(session_applies(Some(resolved), resolved));
+        // Different vault (the qa-live3 cross-copy leak): not applies.
+        assert!(!session_applies(
+            Some(Path::new("/rustanium-gating-nonexistent/other-vault")),
+            resolved
+        ));
+    }
+
+    #[test]
+    fn session_gate_same_vault_path_lexical_trailing_slash_and_dot_segments() {
+        let resolved = Path::new("/rustanium-gating-nonexistent/vault");
+        assert!(same_vault_path(
+            Some(Path::new("/rustanium-gating-nonexistent/vault/")),
+            resolved
+        ));
+        assert!(same_vault_path(
+            Some(Path::new("/rustanium-gating-nonexistent/./vault")),
+            resolved
+        ));
+        // Lexical `..` in the fallback (canonicalize fails here).
+        assert!(same_vault_path(
+            Some(Path::new("/rustanium-gating-nonexistent/other/../vault")),
+            resolved
+        ));
+        // None never matches.
+        assert!(!same_vault_path(None, resolved));
+    }
+
+    #[test]
+    fn session_gate_same_vault_path_case_sensitive_on_linux() {
+        // Component equality is exact (no case folding): on Linux
+        // `Vault` and `vault` are different directories.
+        if cfg!(target_os = "linux") {
+            assert!(!same_vault_path(
+                Some(Path::new("/rustanium-gating-nonexistent/Vault")),
+                Path::new("/rustanium-gating-nonexistent/vault")
+            ));
+        }
+    }
+
+    #[test]
+    fn session_gate_apply_collapsed_restore_intersects_with_existing_folders() {
+        let scan_ids: Vec<NoteId> = vec![
+            "a/b/c.md".to_string(),
+            "a/top.md".to_string(),
+            "Welcome.md".to_string(),
+        ];
+        let saved: HashSet<String> = ["a".to_string(), "a/b".to_string(), "missing".to_string()]
+            .into_iter()
+            .collect();
+        // Nested folder kept, missing folder dropped.
+        assert_eq!(
+            apply_collapsed_restore(&saved, &scan_ids),
+            ["a".to_string(), "a/b".to_string()].into_iter().collect()
+        );
+        // Root-level files create no phantom folders.
+        let phantom: HashSet<String> = ["Welcome.md".to_string(), "".to_string()]
+            .into_iter()
+            .collect();
+        assert!(apply_collapsed_restore(&phantom, &scan_ids).is_empty());
+        // Empty saved set / empty scan stay empty.
+        assert!(apply_collapsed_restore(&HashSet::new(), &scan_ids).is_empty());
+        assert!(apply_collapsed_restore(&saved, &[]).is_empty());
+    }
+
+    #[test]
+    fn session_gate_blocks_collapsed_and_note_from_other_vault() {
+        // The new() restore decision, factored to the gate: a session
+        // saved by vault A must contribute neither collapsed folders
+        // nor an open note to vault B, even when B contains a folder
+        // and a note with the same names.
+        let resolved_b = Path::new("/rustanium-gating-nonexistent/vault-b");
+        let saved_collapsed: HashSet<String> = ["Meetings".to_string()].into_iter().collect();
+        let scan_b: Vec<NoteId> = vec!["Meetings/Weekly.md".to_string()];
+        let applies = session_applies(
+            Some(Path::new("/rustanium-gating-nonexistent/vault-a")),
+            resolved_b,
+        );
+        assert!(!applies);
+        let restored = if applies {
+            apply_collapsed_restore(&saved_collapsed, &scan_b)
+        } else {
+            HashSet::new()
+        };
+        assert!(restored.is_empty());
+        // Same-vault session: both are restored (note still requires
+        // scan membership, as in new()).
+        let applies_a = session_applies(Some(resolved_b), resolved_b);
+        assert!(applies_a);
+        assert_eq!(
+            apply_collapsed_restore(&saved_collapsed, &scan_b),
+            saved_collapsed
+        );
+        assert!(scan_b.iter().any(|id| id == "Meetings/Weekly.md"));
     }
 
     // -- editor font zoom ----------------------------------------------------
