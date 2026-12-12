@@ -206,12 +206,30 @@ pub fn search_style(_theme: &Theme, status: text_input::Status) -> text_input::S
     }
 }
 
-/// Editor style: the iced default in every respect except the selection
-/// fill, which uses ACCENT_SOFT instead of the derived palette
-/// `primary.weak` (contrast rationale: A11Y.md R2).
+/// Editor style: flush with the canvas panel it sits on (UI_SCREENSHOT_AUDIT
+/// C1/P1-1) — the widget must not paint its own box over the pane. Background
+/// is the panel's SURFACE_CANVAS (same token as `theme::panel(SURFACE_CANVAS)`
+/// in `center_pane`); the border is transparent/zero except when focused,
+/// where the iced default's accent (palette `primary.strong`) is kept as the
+/// ACCENT focus cue. Selection fill uses ACCENT_SOFT instead of the derived
+/// palette `primary.weak` (contrast rationale: A11Y.md R2). Placeholder/value
+/// colours are taken unchanged from the iced default.
 pub fn editor_style(theme: &Theme, status: text_editor::Status) -> text_editor::Style {
+    let iced_default = text_editor::default(theme, status);
+    let (border_color, border_width) = if matches!(status, text_editor::Status::Focused { .. }) {
+        (ACCENT, 1.0)
+    } else {
+        (Color::TRANSPARENT, 0.0)
+    };
     text_editor::Style {
+        background: Background::Color(SURFACE_CANVAS),
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: border::radius(0.0),
+        },
+        placeholder: iced_default.placeholder,
+        value: iced_default.value,
         selection: ACCENT_SOFT,
-        ..text_editor::default(theme, status)
     }
 }
