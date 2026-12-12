@@ -295,6 +295,7 @@ fn effective_scope(requested: GraphScope, has_current: bool) -> GraphScope {
         GraphScope::Global
     } else {
         requested
+    }
 }
 
 
