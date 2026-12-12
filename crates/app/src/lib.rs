@@ -4978,7 +4978,6 @@ fn find_bar(app: &App) -> Element<'_, Message> {
         format!("{}/{}", app.find_index + 1, total)
     };
     let main_row = row![
->>>>>>> theirs
         text_input("Find in note…", &app.find_query)
             .id(FIND_ID)
             .on_input(Message::FindChanged)
