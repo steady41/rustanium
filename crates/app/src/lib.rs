@@ -46,6 +46,7 @@ const LEFT_WIDTH: f32 = 240.0;
 const RIGHT_WIDTH: f32 = 260.0;
 const SEARCH_ID: iced::widget::Id = iced::widget::Id::new("rustanium-search");
 const FIND_ID: iced::widget::Id = iced::widget::Id::new("rustanium-find");
+const REPLACE_ID: iced::widget::Id = iced::widget::Id::new("rustanium-replace");
 const EDITOR_ID: iced::widget::Id = iced::widget::Id::new("rustanium-editor");
 const GOTO_ID: iced::widget::Id = iced::widget::Id::new("rustanium-goto");
 const GRAPH_MIN_SCALE: f32 = 0.05;
@@ -330,6 +331,9 @@ pub struct App {
     // `status` field (existing convention), so no error field is needed.
     pub goto_open: bool,
     pub goto_query: String,
+    /// Replace row expanded under the find bar (Ctrl+H).
+    pub replace_open: bool,
+    pub replace_query: String,
     pub palette: PaletteState,
     pub search_results: Vec<DropdownItem>,
     pub tag_filter: Option<String>,
@@ -416,6 +420,10 @@ pub enum Message {
     GotoChanged(String),
     /// Enter in the goto input, or the Jump button.
     GotoSubmit,
+    ToggleReplace,
+    ReplaceChanged(String),
+    ReplaceCurrent,
+    ReplaceAll,
     SaveNow,
     ZoomIn,
     ZoomOut,
@@ -532,6 +540,8 @@ pub fn new() -> App {
         search_focused: false,
         goto_open: false,
         goto_query: String::new(),
+        replace_open: false,
+        replace_query: String::new(),
         palette: PaletteState::new(),
         search_results: Vec::new(),
         tag_filter: None,
@@ -2391,6 +2401,93 @@ fn jump_to_match(app: &mut App) {
     });
 }
 
+/// Absolute byte ranges `(start, end)` of every [`find_in_text`] match
+/// in `text`, in document order. Line starts are computed over
+/// `split_inclusive('\n')` segments, so offsets stay exact for CRLF
+/// text (whose `\r` is part of the segment but not of the line).
+/// Range length is `query.len()` bytes: ASCII folding preserves byte
+/// length, so a match spans exactly that many bytes in the original.
+fn match_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut line_starts: Vec<usize> = Vec::new();
+    let mut offset = 0usize;
+    for segment in text.split_inclusive('\n') {
+        line_starts.push(offset);
+        offset += segment.len();
+    }
+    find_in_text(text, query)
+        .iter()
+        .map(|m| {
+            let start = line_starts[m.line] + m.byte_col;
+            (start, start + query.len())
+        })
+        .collect()
+}
+
+/// Replace the first find match in `text` with `repl` (verbatim).
+/// Semantics mirror [`find_in_text`]: ASCII-case-insensitive,
+/// non-overlapping, computed on the original text. `None` when the
+/// query is empty or has no match.
+fn replace_first(text: &str, query: &str, repl: &str) -> Option<String> {
+    let (start, end) = match_ranges(text, query).into_iter().next()?;
+    let mut out = String::with_capacity(text.len() - (end - start) + repl.len());
+    out.push_str(&text[..start]);
+    out.push_str(repl);
+    out.push_str(&text[end..]);
+    Some(out)
+}
+
+/// Replace every find match in `text` with `repl` (verbatim),
+/// returning `(count, new_text)`. Matches are computed on the
+/// ORIGINAL text and applied right-to-left so earlier offsets stay
+/// valid; replacement text is never rescanned (query `"aa"`,
+/// replacement `"a"` on `"aaaa"` yields `"aa"`, count 2 — and
+/// replacement `"aa"` for query `"a"` terminates). Empty query is a
+/// no-op: `(0, text)`.
+fn replace_all(text: &str, query: &str, repl: &str) -> (usize, String) {
+    let ranges = match_ranges(text, query);
+    let count = ranges.len();
+    let mut out = text.to_string();
+    for (start, end) in ranges.iter().rev() {
+        out.replace_range(*start..*end, repl);
+    }
+    (count, out)
+}
+
+/// Replace the text at match `m` with the current replace query by
+/// performing a real editor edit: select the match range via
+/// `Content::move_to` (selection = `Some(end)`), then
+/// `Action::Edit(Edit::Paste(..))` over the selection. Performing
+/// the edit on the live `Content` (instead of rebuilding it from a
+/// new `String`, as the reload path does) keeps the editor's undo
+/// history intact — Ctrl+Z can undo a replace. Match length in
+/// bytes is `find_query.len()` (ASCII folding preserves lengths).
+/// Does NOT touch dirty/last_edit/derived state; callers mirror the
+/// `EditorAction` handler after editing (see `Message::ReplaceCurrent`).
+fn paste_over_match(app: &mut App, m: MatchPos) {
+    if m.line >= app.content.line_count() {
+        return;
+    }
+    let end = m.byte_col + app.find_query.len();
+    app.center = CenterMode::Editor;
+    app.content.move_to(text_editor::Cursor {
+        position: text_editor::Position {
+            line: m.line,
+            column: m.byte_col,
+        },
+        selection: Some(text_editor::Position {
+            line: m.line,
+            column: end,
+        }),
+    });
+    app.content
+        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+            std::sync::Arc::new(app.replace_query.clone()),
+        )));
+}
+
 /// Best-effort positions for `headings` (titles only) by scanning `text`
 /// lines for a matching ATX heading line, in document order. Fence- and
 /// frontmatter-unaware by design: it only runs if `parse_note` returned
@@ -3178,6 +3275,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 // Keep the query for a later reopen; drop matches.
                 app.find_matches.clear();
                 app.find_index = 0;
+                app.replace_open = false;
             }
         }
         Message::FindChanged(query) => {
@@ -3205,6 +3303,65 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.find_open = false;
             app.find_matches.clear();
             app.find_index = 0;
+            app.replace_open = false;
+        }
+        Message::ToggleReplace => {
+            if !app.find_open {
+                // Ctrl+H with the find bar closed opens BOTH bars
+                // (and focuses the replace input).
+                app.find_open = true;
+                app.replace_open = true;
+                app.find_index = 0;
+                recompute_find_matches(app);
+                jump_to_match(app);
+                task = iced::widget::operation::focus(REPLACE_ID);
+            } else {
+                app.replace_open = !app.replace_open;
+                if app.replace_open {
+                    task = iced::widget::operation::focus(REPLACE_ID);
+                }
+            }
+        }
+        Message::ReplaceChanged(query) => {
+            app.replace_query = query;
+        }
+        Message::ReplaceCurrent => {
+            if app.find_open {
+                if let Some(m) = app.find_matches.get(app.find_index).copied() {
+                    paste_over_match(app, m);
+                    app.dirty = true;
+                    app.last_edit = Some(Instant::now());
+                    // Recomputes preview/headings + find matches
+                    // (index clamped by apply_find_matches).
+                    refresh_derived(app);
+                    app.status = "Replaced 1 occurrence".to_string();
+                    // Cursor to the next match (the clamped index
+                    // now points at the match after the replaced
+                    // one; jump no-ops when none remain).
+                    jump_to_match(app);
+                }
+            }
+        }
+        Message::ReplaceAll => {
+            if app.find_open && !app.find_matches.is_empty() {
+                let targets = app.find_matches.clone();
+                let count = targets.len();
+                // Right-to-left on the live buffer: edits at later
+                // positions cannot shift earlier match positions.
+                // Each Paste is its own undo step (see plan doc).
+                for m in targets.iter().rev() {
+                    paste_over_match(app, *m);
+                }
+                app.dirty = true;
+                app.last_edit = Some(Instant::now());
+                refresh_derived(app);
+                app.find_index = 0;
+                app.status = if count == 1 {
+                    "Replaced 1 occurrence".to_string()
+                } else {
+                    format!("Replaced {count} occurrences")
+                };
+            }
         }
         Message::SearchChanged(query) => {
             app.tag_filter = None;
@@ -3307,15 +3464,17 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ClearSearch => {
             // Escape precedence (subscription maps Escape here
             // unconditionally; gating lives in update): shortcuts
-            // overlay (prelude above) > goto bar > find bar > zen
-            // (only when the quick search is NOT active) > context
-            // menu > search. (The replace bar, when it lands, slots
-            // between goto and find: goto > replace > find > zen >
-            // context > search.)
+            // overlay (prelude above) > goto bar > replace row > find
+            // bar > zen (only when the quick search is NOT active) >
+            // context menu > search.
             let search_active = app.search_focused && !app.search_query.is_empty();
             if app.goto_open {
                 app.goto_open = false;
                 task = iced::widget::operation::focus(EDITOR_ID);
+            } else if app.replace_open {
+                // An open replace row consumes the first Escape
+                // (the find bar stays open underneath it).
+                app.replace_open = false;
             } else if app.find_open {
                 // An open find bar consumes the first Escape; only
                 // then does Escape clear the switcher.
@@ -3946,6 +4105,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                         }
                         if c.eq_ignore_ascii_case("s") && !modifiers.shift() {
                             return Some(Message::SaveNow);
+                        }
+                        if c.eq_ignore_ascii_case("h") && !modifiers.shift() {
+                            return Some(Message::ToggleReplace);
                         }
                         if c.eq_ignore_ascii_case("d") && modifiers.shift() {
                             return Some(Message::OpenToday);
@@ -4798,10 +4960,14 @@ fn goto_bar(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-/// Bottom-of-pane find bar (Ctrl+F): query input, `{current}/{total}`
-/// label (or "No matches"), Prev/Next/Close buttons. Enter in the input
+/// Bottom-of-centre-pane find bar (Ctrl+F), mirroring the goto bar:
+/// find input (Enter submits as FindNext), match count label (or
+/// "No matches"), Prev/Next/Close buttons. Enter in the input
 /// submits as FindNext (`on_submit`); Shift+Enter goes to FindPrev via
 /// the keyboard subscription; Escape closes via ClearSearch precedence.
+/// When `replace_open` (Ctrl+H), a second row appears underneath:
+/// replacement input + Replace / Replace All buttons (Enter there
+/// submits ReplaceCurrent).
 fn find_bar(app: &App) -> Element<'_, Message> {
     let total = app.find_matches.len();
     let label = if app.find_query.is_empty() {
@@ -4811,7 +4977,8 @@ fn find_bar(app: &App) -> Element<'_, Message> {
     } else {
         format!("{}/{}", app.find_index + 1, total)
     };
-    row![
+    let main_row = row![
+>>>>>>> theirs
         text_input("Find in note…", &app.find_query)
             .id(FIND_ID)
             .on_input(Message::FindChanged)
@@ -4825,9 +4992,39 @@ fn find_bar(app: &App) -> Element<'_, Message> {
         ghost_button("Close", false, Some(Message::FindClose)),
     ]
     .align_y(Alignment::Center)
-    .spacing(SPACE_8)
-    .padding([SPACE_4, SPACE_8])
-    .into()
+    .spacing(SPACE_8);
+    if app.replace_open {
+        let has_match = !app.find_matches.is_empty();
+        column![
+            main_row,
+            row![
+                text_input("Replace with…", &app.replace_query)
+                    .id(REPLACE_ID)
+                    .on_input(Message::ReplaceChanged)
+                    .on_submit(Message::ReplaceCurrent)
+                    .style(theme::search_style)
+                    .padding([SPACE_4, SPACE_12])
+                    .width(Fill),
+                ghost_button(
+                    "Replace",
+                    false,
+                    has_match.then_some(Message::ReplaceCurrent)
+                ),
+                ghost_button(
+                    "Replace All",
+                    false,
+                    has_match.then_some(Message::ReplaceAll)
+                ),
+            ]
+            .align_y(Alignment::Center)
+            .spacing(SPACE_8),
+        ]
+        .spacing(SPACE_4)
+        .padding([SPACE_4, SPACE_8])
+        .into()
+    } else {
+        main_row.padding([SPACE_4, SPACE_8]).into()
+    }
 }
 
 fn section_header(title: impl Into<String>) -> Element<'static, Message> {
@@ -6844,6 +7041,69 @@ mod tests {
         // "héllo": é = bytes 1..3. Caret at byte 2 (mid-é) clamps to 1,
         // whose char is the word char é -> the whole word.
         assert_eq!(word_at("héllo", 2).as_deref(), Some("héllo"));
+    }
+
+    // -- replace in note (Ctrl+H; befbf5d tests, consolidated into the
+    // single `mod tests` — no new module or helpers duplicated) --
+    #[test]
+    fn replace_first_replaces_only_first_match() {
+        assert_eq!(
+            replace_first("foo bar foo", "foo", "baz"),
+            Some("baz bar foo".to_string())
+        );
+        assert_eq!(replace_first("foo", "bar", "baz"), None);
+    }
+
+    #[test]
+    fn replace_all_replaces_every_match_and_counts() {
+        assert_eq!(
+            replace_all("foo bar foo", "foo", "baz"),
+            (2, "baz bar baz".to_string())
+        );
+        assert_eq!(replace_all("foo", "bar", "baz"), (0, "foo".to_string()));
+    }
+
+    #[test]
+    fn replace_empty_query_is_noop() {
+        assert_eq!(replace_first("foo", "", "baz"), None);
+        assert_eq!(replace_all("foo", "", "baz"), (0, "foo".to_string()));
+    }
+
+    #[test]
+    fn replace_overlap_semantics_match_find() {
+        // Non-overlapping on the ORIGINAL text; replacements are
+        // never rescanned, so this terminates with a defined result.
+        assert_eq!(replace_all("aaaa", "aa", "a"), (2, "aa".to_string()));
+        assert_eq!(replace_all("a a", "a", "aa"), (2, "aa aa".to_string()));
+    }
+
+    #[test]
+    fn replace_is_ascii_case_insensitive_like_find() {
+        // Matched substrings in the original case are replaced by
+        // the replacement verbatim.
+        assert_eq!(
+            replace_all("Foo FOO foo", "foo", "x"),
+            (3, "x x x".to_string())
+        );
+    }
+
+    #[test]
+    fn replace_handles_unicode_text_and_multiline() {
+        // ASCII query in text with multibyte chars before the match:
+        // absolute offsets must stay on char boundaries.
+        assert_eq!(
+            replace_all("café Foo café", "foo", "x"),
+            (1, "café x café".to_string())
+        );
+        assert_eq!(
+            replace_all("a\nFoo\nb foo", "foo", "bar"),
+            (2, "a\nbar\nb bar".to_string())
+        );
+        // CRLF line endings survive replacement byte-for-byte.
+        assert_eq!(
+            replace_all("Foo\r\nfoo", "foo", "x"),
+            (2, "x\r\nx".to_string())
+        );
     }
 }
 
