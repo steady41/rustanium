@@ -351,6 +351,9 @@ pub enum Message {
     OpenSearchSelected,
     ClearSearch,
     OpenFile(String),
+    /// Open a content-search hit's note and jump the editor cursor to
+    /// the hit line (click on a Hit row; Enter delegates here too).
+    OpenHit(SearchHit),
     /// A preview-mode link was clicked; payload is the raw destination
     /// (wikilink target or markdown dest_url) from `preview_view_linked`.
     OpenPreviewLink(String),
@@ -2672,6 +2675,68 @@ pub fn merge_results(
     out
 }
 
+/// Clamp a 1-based hit line number to a 0-based editor line index.
+/// Defensive: `line_no == 0` (should not occur — `search_contents`
+/// numbers lines from 1) is treated as line 1 → 0; a stale hit past the
+/// end of the (possibly changed) buffer clamps to the last line;
+/// `total_lines == 0` yields 0. Pure; unit-tested.
+fn jump_target_line(hit_line_no: usize, total_lines: usize) -> usize {
+    if total_lines == 0 {
+        return 0;
+    }
+    hit_line_no.saturating_sub(1).min(total_lines - 1)
+}
+
+/// Jump the editor cursor to the 1-based `hit_line_no` (clamped via
+/// [`jump_target_line`]), switching the center pane to Editor mode first
+/// (mirroring outline-jump's `JumpToHeading` handler: the editor
+/// cursor/viewport only exist in Editor mode).
+///
+/// Jump API is outline-jump's, verbatim (iced 0.14.0 docs): there is no
+/// `Action::MoveTo` variant and `Cursor` has no constructor, so the
+/// struct-literal `Content::move_to` call below is the only
+/// absolute-position API:
+/// `pub fn move_to(&mut self, cursor: Cursor)`,
+/// `pub struct Cursor { pub position: Position, pub selection:
+/// Option<Position> }`, `pub struct Position { pub line: usize, pub
+/// column: usize }`.
+///
+/// Reveal caveat (documented in outline-jump, unchanged here): nothing
+/// promises the viewport scrolls to reveal the caret on `move_to`. This
+/// patch deliberately uses `move_to` only; if QA shows the caret moves
+/// but the viewport does not follow, the fallback is to read
+/// `content.cursor().position.line` first (getter verified to exist in
+/// outline-jump's research) and also `perform(Action::Scroll { lines:
+/// target - current })` — not implemented until QA decides.
+fn jump_to_hit_line(app: &mut App, hit_line_no: usize) {
+    if app.current_id.is_none() {
+        return;
+    }
+    app.center = CenterMode::Editor;
+    let target = jump_target_line(hit_line_no, app.content.line_count());
+    app.content.move_to(text_editor::Cursor {
+        position: text_editor::Position {
+            line: target,
+            column: 0,
+        },
+        selection: None,
+    });
+}
+
+/// Open a content-search hit's note and jump to its line. Shared by the
+/// Hit-row click (`Message::OpenHit`) and Enter on a selected Hit row
+/// (`OpenSearchSelected`). Jumps only after a successful `open_note`
+/// (a failed save/load abort leaves the current note and mode alone);
+/// on success the search is cleared first, then the jump runs.
+fn open_hit(app: &mut App, hit: &SearchHit) -> bool {
+    if !open_note(app, &hit.id) {
+        return false;
+    }
+    clear_search(app);
+    jump_to_hit_line(app, hit.line_no);
+    true
+}
+
 /// Recompute dropdown rows: exact tag IDs when a tag filter is
 /// active (gap-analysis fix: never route tag clicks through the
 /// title-only fuzzy ranker), recency-ordered for an empty query,
@@ -2949,21 +3014,23 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                     }
                 }
             } else {
-                // TODO(line-jump): Hit rows open the note only; jumping
-                // to hit.line_no needs an editor scroll/selection API
-                // that is not wired yet.
-                let picked_id = app
+                let picked = app
                     .search_results
                     .get(app.palette.selected())
                     .or_else(|| app.search_results.first())
-                    .map(|item| match item {
-                        DropdownItem::Note(id) => id.clone(),
-                        DropdownItem::Hit(hit) => hit.id.clone(),
-                    });
-                if let Some(id) = picked_id {
-                    if open_note(app, &id) {
-                        clear_search(app);
+                    .cloned();
+                match picked {
+                    Some(DropdownItem::Note(id)) => {
+                        if open_note(app, &id) {
+                            clear_search(app);
+                        }
                     }
+                    // Enter on a Hit row opens the note and jumps to the
+                    // hit line (same path as clicking the row).
+                    Some(DropdownItem::Hit(hit)) => {
+                        let _ = open_hit(app, &hit);
+                    }
+                    None => {}
                 }
             }
         }
@@ -3011,6 +3078,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if open_note(app, &id) {
                 clear_search(app);
             }
+        }
+        Message::OpenHit(hit) => {
+            let _ = open_hit(app, &hit);
         }
         Message::ToggleFolder(path) => {
             if !app.collapsed.remove(&path) {
@@ -4108,7 +4178,7 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                         .width(Fill)
                         .style(theme::nav_button_style(selected))
                         .padding([SPACE_4, SPACE_8])
-                        .on_press(Message::OpenFile(hit.id.clone())),
+                        .on_press(Message::OpenHit(hit.clone())),
                     );
                 }
             }
@@ -6264,6 +6334,36 @@ mod tests {
         // Boundary (exactly 500ms) and well past it: allowed.
         assert!(create_allowed(Some(t0), t0 + Duration::from_millis(500)));
         assert!(create_allowed(Some(t0), t0 + Duration::from_secs(2)));
+    }
+
+    // -- search-hit jump target -------------------------------------------
+    //
+    // Pure clamp logic only; `jump_to_hit_line`/`open_hit` themselves
+    // need the GUI/editor (manual QA, see SEARCH_HIT_JUMP.md).
+
+    #[test]
+    fn jump_target_line_zero_and_one_map_to_first_line() {
+        assert_eq!(jump_target_line(0, 10), 0); // defensive: 0 treated as 1
+        assert_eq!(jump_target_line(1, 10), 0);
+    }
+
+    #[test]
+    fn jump_target_line_mid_document() {
+        assert_eq!(jump_target_line(5, 10), 4);
+        assert_eq!(jump_target_line(10, 10), 9);
+    }
+
+    #[test]
+    fn jump_target_line_beyond_end_clamps_to_last() {
+        assert_eq!(jump_target_line(11, 10), 9);
+        assert_eq!(jump_target_line(9999, 10), 9);
+    }
+
+    #[test]
+    fn jump_target_line_zero_total_is_zero() {
+        assert_eq!(jump_target_line(0, 0), 0);
+        assert_eq!(jump_target_line(1, 0), 0);
+        assert_eq!(jump_target_line(42, 0), 0);
     }
 }
 
