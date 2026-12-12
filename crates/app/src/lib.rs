@@ -6766,21 +6766,33 @@ fn center_pane(app: &App) -> Element<'_, Message> {
             // Scope toggle, visible only in Graph mode. Local is
             // disabled (on_press_maybe None) with no note to center on.
             let scope = effective_scope(app.graph_scope, app.current_id.is_some());
-            buttons = buttons
-                .push(icon_ghost_button(
+            // Graph-only buttons form two sub-rows (scope, then
+            // export) so the modes row above keeps its SPACE_8 rhythm
+            // in every mode. A SPACE_8 spacer between children of
+            // `buttons` widens the inter-group gap to 8+8+8=24px (the
+            // outer row's spacing on either side of the spacer) vs
+            // 8px within a group — the same spacer idiom as the stats
+            // column's container("").height(SPACE_8). Sub-rows use
+            // align_y(Center), matching the title_bar row below, so
+            // the header stays aligned as in Editor/Preview.
+            let scope_buttons = row![
+                icon_ghost_button(
                     "Global",
                     ICON_FOLDER,
                     scope == GraphScope::Global,
                     Some(Message::SetGraphScope(GraphScope::Global)),
-                ))
-                .push(icon_ghost_button(
+                ),
+                icon_ghost_button(
                     "Local",
                     ICON_FILE_TEXT,
                     scope == GraphScope::Local,
                     app.current_id
                         .is_some()
                         .then_some(Message::SetGraphScope(GraphScope::Local)),
-                ));
+                ),
+            ]
+            .spacing(SPACE_8)
+            .align_y(Alignment::Center);
             // No download/export icon asset exists in assets/icons/
             // (file-text is already the Local-scope/sidebar note icon,
             // and graph would duplicate the neighbour), so text-only
@@ -6792,16 +6804,25 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                 app.graph_layout.is_some(),
                 !app.files.is_empty(),
             );
-            buttons = buttons.push(ghost_button(
-                "Export SVG",
-                false,
-                enabled.then_some(Message::ExportGraphSvg),
-            ));
-            buttons = buttons.push(ghost_button(
-                "Export PNG",
-                false,
-                enabled.then_some(Message::ExportGraphPng),
-            ));
+            let export_buttons = row![
+                ghost_button(
+                    "Export SVG",
+                    false,
+                    enabled.then_some(Message::ExportGraphSvg),
+                ),
+                ghost_button(
+                    "Export PNG",
+                    false,
+                    enabled.then_some(Message::ExportGraphPng),
+                ),
+            ]
+            .spacing(SPACE_8)
+            .align_y(Alignment::Center);
+            buttons = buttons
+                .push(container("").width(SPACE_8))
+                .push(scope_buttons)
+                .push(container("").width(SPACE_8))
+                .push(export_buttons);
         }
         let title_bar = pane_grid::TitleBar::new(
             row![ui_text(title).size(14).color(TEXT_PRIMARY).width(Fill), buttons]
