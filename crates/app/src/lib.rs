@@ -47,6 +47,11 @@ use theme::{
 
 const LEFT_WIDTH: f32 = 240.0;
 const RIGHT_WIDTH: f32 = 260.0;
+/// Max width of the centered text column in the center pane. Editor,
+/// preview and home all use it with the same `SPACE_24` padding, so
+/// the text measure tops out at 768 - 2*24 = 720px on a wide pane and
+/// the inset does not jump when switching modes.
+const TEXT_COLUMN_MAX_WIDTH: f32 = 768.0;
 const SEARCH_ID: iced::widget::Id = iced::widget::Id::new("rustanium-search");
 const FIND_ID: iced::widget::Id = iced::widget::Id::new("rustanium-find");
 const REPLACE_ID: iced::widget::Id = iced::widget::Id::new("rustanium-replace");
@@ -5514,12 +5519,18 @@ fn home_dashboard(app: &App) -> Element<'_, Message> {
     .spacing(SPACE_8);
     col = col.push(actions);
 
-    container(scrollable(col.spacing(SPACE_24)).height(Fill))
-        .padding(SPACE_24)
-        .width(Fill)
-        .height(Fill)
-        .style(|_| theme::panel(SURFACE_CANVAS))
-        .into()
+    container(
+        container(scrollable(col.spacing(SPACE_24)).height(Fill))
+            .padding(SPACE_24)
+            .width(Fill)
+            .max_width(TEXT_COLUMN_MAX_WIDTH)
+            .height(Fill),
+    )
+    .width(Fill)
+    .height(Fill)
+    .align_x(Alignment::Center)
+    .style(|_| theme::panel(SURFACE_CANVAS))
+    .into()
 }
 
 fn center_pane(app: &App) -> Element<'_, Message> {
@@ -5593,7 +5604,8 @@ fn center_pane(app: &App) -> Element<'_, Message> {
         let title_bar = pane_grid::TitleBar::new(
             row![ui_text(title).size(14).color(TEXT_PRIMARY).width(Fill), buttons]
                 .spacing(SPACE_16)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .padding([SPACE_8, SPACE_24]),
         );
 
         // No note open (deleted current note, or an empty vault):
@@ -5622,17 +5634,23 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                         .into()
                 } else {
                     container(
-                        scrollable(preview_view_linked(
-                            &app.preview_blocks,
-                            Message::OpenPreviewLink,
-                        ))
-                        .height(Fill),
-                    )
+                        container(
+                            scrollable(preview_view_linked(
+                                &app.preview_blocks,
+                                Message::OpenPreviewLink,
+                            ))
+                            .height(Fill),
+                        )
                         .padding(SPACE_24)
                         .width(Fill)
-                        .height(Fill)
-                        .style(|_| theme::panel(SURFACE_CANVAS))
-                        .into()
+                        .max_width(TEXT_COLUMN_MAX_WIDTH)
+                        .height(Fill),
+                    )
+                    .width(Fill)
+                    .height(Fill)
+                    .align_x(Alignment::Center)
+                    .style(|_| theme::panel(SURFACE_CANVAS))
+                    .into()
                 }
             }
             CenterMode::Editor => {
@@ -5670,16 +5688,31 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                 )
                 .on_move(|pos| Message::EditorMouseMoved(pos))
                 .on_right_press(Message::EditorContextMenuRequest);
-                let base: Element<'_, Message> = container(editor)
-                    .padding(SPACE_24)
-                    .width(Fill)
-                    .height(Fill)
-                    .style(|_| theme::panel(SURFACE_CANVAS))
-                    .into();
+                let base: Element<'_, Message> = container(
+                    container(editor)
+                        .padding(SPACE_24)
+                        .width(Fill)
+                        .max_width(TEXT_COLUMN_MAX_WIDTH)
+                        .height(Fill),
+                )
+                .width(Fill)
+                .height(Fill)
+                .align_x(Alignment::Center)
+                .style(|_| theme::panel(SURFACE_CANVAS))
+                .into();
                 match app.context_menu {
                     Some(anchor) => {
+                        // The editor-relative anchor now starts at the
+                        // centered column, not the pane edge: shift it
+                        // by the column offset (from the same pane-size
+                        // estimate the clamp below already uses) so the
+                        // menu still opens at the cursor. Zero on panes
+                        // narrower than the column, i.e. unchanged there.
                         let pos = match editor_available_size(app) {
                             Some(available) => {
+                                let offset_x =
+                                    ((available.0 - TEXT_COLUMN_MAX_WIDTH) / 2.0).max(0.0);
+                                let anchor = Point::new(anchor.x + offset_x, anchor.y);
                                 clamp_position(anchor, available, CONTEXT_MENU_SIZE)
                             }
                             None => anchor,
