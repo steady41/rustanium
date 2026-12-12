@@ -395,6 +395,13 @@ pub struct App {
     /// a note is opened by any path; disappearing rows are repaired by
     /// `resolve_selection` at move/normalize time.
     pub tree_selected: Option<RowId>,
+    /// Snapshot names in `.snapshots/`, ascending (oldest first); refreshed
+    /// only inside `reindex` (the single scan funnel), never per frame.
+    pub snapshots: Vec<String>,
+    /// Original ids currently in the vault trash (`.trash/`), refreshed
+    /// alongside every `reindex` scan. Empty when the trash is empty or
+    /// the vault could not list it.
+    pub trash_entries: Vec<String>,
     pub status: String,
     // Editor.
     pub current_id: Option<String>,
@@ -576,6 +583,8 @@ pub enum Message {
     OpenDate(String),
     RenameCurrent,
     DeleteCurrent,
+    RestoreTrash(String),
+    EraseTrash(String),
     EditorAction(text_editor::Action),
     ToggleFind,
     FindChanged(String),
@@ -609,6 +618,8 @@ pub enum Message {
     ReplaceCurrent,
     ReplaceAll,
     SaveNow,
+    TakeSnapshot,
+    RestoreSnapshot(String),
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -778,6 +789,8 @@ pub fn new() -> App {
         tree_filter: String::new(),
         tree_focused: false,
         tree_selected: None,
+        snapshots: Vec::new(),
+        trash_entries: Vec::new(),
         status: seed_error.or(vault_error).unwrap_or_default(),
         current_id: None,
         content: text_editor::Content::new(),
@@ -1597,6 +1610,11 @@ fn reindex(app: &mut App) {
                 .map(|(tag, notes)| (tag, notes.len()))
                 .collect();
             app.graph_dirty = true;
+            // Single refresh site for the snapshot list: every reindex
+            // (startup, watcher polls, create/rename/delete,
+            // snapshot/restore handlers) keeps it current.
+            refresh_snapshots(app);
+            refresh_trash(app);
         }
         Err(e) => {
             logging::log_line(&format!("reindex scan failed: {e}"));
@@ -1633,6 +1651,49 @@ fn collect_unresolved(
         }
     }
     (rows, total)
+}
+
+/// Refresh `trash_entries` from the vault. Called from `reindex` (so
+/// startup, watcher-triggered rescans, and every create/rename/delete
+/// keep it current) and after erase. On error the list is cleared and
+/// the failure is logged only — the status line is left to whoever
+/// triggered the rescan (no status overwrite on the happy scan path).
+fn refresh_trash(app: &mut App) {
+    let Some(vault) = app.vault.clone() else {
+        app.trash_entries.clear();
+        return;
+    };
+    match vault.list_trash() {
+        Ok(entries) => app.trash_entries = entries,
+        Err(e) => {
+            logging::log_line(&format!("trash list failed: {e}"));
+            app.trash_entries.clear();
+        }
+    }
+}
+
+/// (stem, parent path) for a trashed original id: `folder/note (2).md`
+/// -> `("note (2)", "folder")`, a root file -> `("note", "")`. The stem
+/// strips a trailing `.md` (any case); uniquifier suffixes are kept.
+fn trash_label(id: &str) -> (String, String) {
+    let (file, parent) = match id.rfind('/') {
+        Some(i) => (&id[i + 1..], &id[..i]),
+        None => (id, ""),
+    };
+    let bytes = file.as_bytes();
+    let stem = if bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".md") {
+        // Last 3 bytes are ASCII ".md", so len-3 is a char boundary.
+        &file[..file.len() - 3]
+    } else {
+        file
+    };
+    (stem.to_string(), parent.to_string())
+}
+
+/// The inspector Trash section is hidden entirely when there is nothing
+/// in the trash (cleaner than an always-present empty state line).
+fn show_trash(entries_len: usize) -> bool {
+    entries_len > 0
 }
 
 /// Last path component only, for logging (never log full vault paths).
@@ -1719,6 +1780,42 @@ fn filter_backlinks(
     sort: BacklinkSort,
 ) -> Vec<String> {
     filter_sort_ids(items, query, sort)
+}
+
+/// Human label for a snapshot name: `"20261210-143022"` ->
+/// `"2026-12-10 14:30"` (seconds dropped); a trailing collision suffix is
+/// kept (`"…-143022-2"` -> `"2026-12-10 14:30-2"`). Anything that is not a
+/// `YYYYMMDD-HHMMSS[-n]` name passes through unchanged.
+fn snapshot_label(name: &str) -> String {
+    let (base, suffix) = match name.rfind('-') {
+        Some(idx) if idx > 0 => {
+            let tail = &name[idx + 1..];
+            let has_suffix = !tail.is_empty()
+                && tail.bytes().all(|b| b.is_ascii_digit())
+                && name[..idx].contains('-');
+            if has_suffix {
+                (&name[..idx], &name[idx..])
+            } else {
+                (name, "")
+            }
+        }
+        _ => (name, ""),
+    };
+    let valid = base.len() == 15
+        && base.as_bytes().get(8) == Some(&b'-')
+        && base.bytes().enumerate().all(|(i, b)| i == 8 || b.is_ascii_digit());
+    if !valid {
+        return name.to_string();
+    }
+    format!(
+        "{}-{}-{} {}:{}{}",
+        &base[0..4],
+        &base[4..6],
+        &base[6..8],
+        &base[9..11],
+        &base[11..13],
+        suffix
+    )
 }
 
 /// Folder prefixes containing `id`, shallowest first:
@@ -3019,6 +3116,74 @@ fn save_current(app: &mut App) -> bool {
         Err(e) => {
             logging::log_line(&format!("autosave save failed id={id}: {e}"));
             app.status = format!("save failed: {e}");
+            false
+        }
+    }
+}
+
+/// Refresh `snapshots` from the vault. Called only from `reindex` (the
+/// single funnel). On error the old list is kept and the failure logged
+/// (status belongs to whoever triggered the rescan).
+fn refresh_snapshots(app: &mut App) {
+    let Some(vault) = app.vault.clone() else {
+        return;
+    };
+    match vault.list_snapshots() {
+        Ok(list) => app.snapshots = list,
+        Err(e) => {
+            logging::log_line(&format!("snapshot list failed: {e}"));
+        }
+    }
+}
+
+/// Save-first guard shared by the snapshot handlers (mirrors the
+/// `open_note` pattern): a dirty current note is saved before any
+/// snapshot/restore, so disk state == editor buffer at the moment the
+/// vault operation runs. If the save fails, abort with a status error —
+/// snapshotting stale disk state while edits sit unsaved in the buffer
+/// would be misleading. Returns true when it is safe to proceed.
+fn saved_or_abort(app: &mut App, action: &str) -> bool {
+    if app.dirty && !save_current(app) {
+        let detail = app.status.clone();
+        app.status = format!("{action} aborted: {detail}");
+        false
+    } else {
+        true
+    }
+}
+
+/// Reload the current note's editor buffer from disk unconditionally
+/// (post-restore path: the caller has already save-first guarded, so the
+/// buffer is clean and disk is the authority again). Mirrors PollVault's
+/// reload-if-clean branch, minus its status line — callers set their own
+/// status. Returns true when a note was reloaded; no-op with no note open.
+/// If the current file vanished from `app.files`, clears the editor like
+/// PollVault's deleted-on-disk branch.
+fn reload_current(app: &mut App) -> bool {
+    let (Some(vault), Some(current)) = (app.vault.clone(), app.current_id.clone()) else {
+        return false;
+    };
+    if !app.files.contains(&current) {
+        app.current_id = None;
+        app.content = text_editor::Content::new();
+        app.dirty = false;
+        app.last_edit = None;
+        app.last_saved_text.clear();
+        app.external_changed = false;
+        refresh_derived(app);
+        return false;
+    }
+    match vault.load(&current) {
+        Ok(disk) => {
+            app.content = text_editor::Content::with_text(&disk);
+            app.last_saved_text = disk;
+            app.dirty = false;
+            app.external_changed = false;
+            refresh_derived(app);
+            true
+        }
+        Err(e) => {
+            logging::log_line(&format!("reload current failed id={current}: {e}"));
             false
         }
     }
@@ -4446,11 +4611,55 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         if app.center == CenterMode::Graph {
                             build_graph(app);
                         }
-                        app.status = format!("deleted {id}");
+                        app.status = format!("moved to trash: {id}");
                     }
                     Err(e) => {
                         logging::log_line(&format!("delete failed id={id}: {e}"));
                         app.status = format!("delete failed: {e}");
+                    }
+                }
+            }
+        }
+        Message::RestoreTrash(id) => {
+            // Save-first guard mirrors open_note's switch logic:
+            // restoring opens the note, so a failed save aborts it
+            // (save_current has already set the status line).
+            if app.dirty && !save_current(app) {
+                // Aborted.
+            } else if let Some(vault) = app.vault.clone() {
+                match vault.restore(&id) {
+                    Ok(restored) => {
+                        reindex(app);
+                        if open_note(app, &restored) {
+                            clear_search(app);
+                            app.status = format!("restored: {restored}");
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        app.status = format!("cannot restore: {id} already exists");
+                    }
+                    Err(e) => {
+                        logging::log_line(&format!("restore failed id={id}: {e}"));
+                        app.status = format!("restore failed: {e}");
+                    }
+                }
+            }
+        }
+        Message::EraseTrash(id) => {
+            // MVP: no confirmation dialog — Erase is immediate (the row
+            // is in the Trash panel, not the file tree, by design).
+            if app.current_id.as_deref() == Some(id.as_str()) {
+                app.status = format!("cannot erase open note: {id}");
+            } else if let Some(vault) = app.vault.clone() {
+                match vault.erase(&id) {
+                    Ok(()) => {
+                        refresh_trash(app);
+                        app.status = format!("erased: {id}");
+                    }
+                    Err(e) => {
+                        logging::log_line(&format!("erase failed id={id}: {e}"));
+                        refresh_trash(app);
+                        app.status = format!("erase failed: {e}");
                     }
                 }
             }
@@ -4773,6 +4982,68 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ZoomReset => {
             app.editor_font_size = zoom_reset();
             app.status = format!("editor font {}%", zoom_percent(app.editor_font_size));
+        }
+        Message::TakeSnapshot => {
+            // Save-first: snapshot disk state must include the buffer.
+            // vault.snapshot() copies synchronously in update() — the UI
+            // freezes for O(vault size) I/O. Accepted MVP tradeoff (vaults
+            // are .md text); a future patch can move it to a thread+poll.
+            if saved_or_abort(app, "snapshot") {
+                if let Some(vault) = app.vault.clone() {
+                    match vault.snapshot() {
+                        Ok(name) => {
+                            // reindex refreshes app.snapshots (single funnel).
+                            reindex(app);
+                            app.status = format!("snapshot created: {name}");
+                        }
+                        Err(e) => {
+                            logging::log_line(&format!("snapshot failed: {e}"));
+                            app.status = format!("snapshot failed: {e}");
+                        }
+                    }
+                }
+            }
+        }
+        Message::RestoreSnapshot(name) => {
+            // Ordering: (1) save-first guard makes buffer == disk,
+            // (2) safety snapshot of the pre-restore state (abort if it
+            // fails), (3) overlay restore, (4) reindex + reload current
+            // note from disk (now clean) + rebuild search rows.
+            if saved_or_abort(app, "restore") {
+                if let Some(vault) = app.vault.clone() {
+                    match vault.snapshot() {
+                        Err(e) => {
+                            logging::log_line(&format!("restore safety snapshot failed: {e}"));
+                            app.status =
+                                format!("restore aborted: safety snapshot failed: {e}");
+                        }
+                        Ok(safety) => {
+                            logging::log_line(&format!(
+                                "pre-restore safety snapshot {safety}"
+                            ));
+                            match vault.restore_snapshot(&name) {
+                                Ok(count) => {
+                                    reindex(app);
+                                    reload_current(app);
+                                    rebuild_search(app);
+                                    app.status = format!("restored {name} ({count} files)");
+                                }
+                                Err(e) => {
+                                    // A partial overlay may already have
+                                    // landed; resync UI with disk either way.
+                                    logging::log_line(&format!(
+                                        "restore snapshot {name} failed: {e}"
+                                    ));
+                                    reindex(app);
+                                    reload_current(app);
+                                    rebuild_search(app);
+                                    app.status = format!("restore failed: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         Message::AutosaveTick => {
             if app.current_id.is_none() {
@@ -6819,6 +7090,25 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
         }
     }
 
+    // Trash section (hidden entirely when empty — see show_trash).
+    let mut trash_col = column![section_header(format!("Trash ({})", app.trash_entries.len()))]
+        .spacing(SPACE_8);
+    for id in &app.trash_entries {
+        let (stem, parent) = trash_label(id);
+        let mut labels = column![ui_text(stem).size(13).color(TEXT_PRIMARY)];
+        if !parent.is_empty() {
+            labels = labels.push(ui_text(parent).size(11).color(TEXT_MUTED));
+        }
+        trash_col = trash_col.push(
+            row![
+                labels.width(Fill),
+                ghost_button("Restore", false, Some(Message::RestoreTrash(id.clone()))),
+                ghost_button("Erase", false, Some(Message::EraseTrash(id.clone()))),
+            ]
+            .spacing(SPACE_4),
+        );
+    }
+
     let mut outline_col = column![section_header("Outline")].spacing(SPACE_8);
     if current.is_none() {
         outline_col =
@@ -6978,15 +7268,47 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
         body_col = body_col.push(Element::from(unresolved_col));
     }
     // Inspector order: Backlinks -> Unlinked mentions (if any) ->
-    // Outgoing -> Unresolved (if any) -> Tags -> Outline ->
-    // Properties (if any) -> Stats.
-    let mut body_col = body_col
-        .push(Element::from(tags_col))
-        .push(Element::from(outline_col));
+    // Outgoing -> Unresolved (if any) -> Tags -> Trash (if any) ->
+    // Outline -> Properties (if any) -> Stats -> Snapshots (if any).
+    let mut body_col = body_col.push(Element::from(tags_col));
+    // Trash section (hidden entirely when empty — see show_trash).
+    if show_trash(app.trash_entries.len()) {
+        body_col = body_col.push(Element::from(trash_col));
+    }
+    body_col = body_col.push(Element::from(outline_col));
     if props_visible {
         body_col = body_col.push(Element::from(props_col));
     }
-    let body = scrollable(body_col.push(Element::from(stats_col))).height(Fill);
+    body_col = body_col.push(Element::from(stats_col));
+    // Snapshots section is hidden entirely when there are none (chosen over
+    // an empty-state line: most vaults have no snapshots yet, and the
+    // inspector should not grow a permanent dead section). Newest first.
+    if !app.snapshots.is_empty() {
+        let mut snap_col = column![section_header(format!(
+            "Snapshots ({})",
+            app.snapshots.len()
+        ))]
+        .spacing(SPACE_8);
+        for name in app.snapshots.iter().rev() {
+            snap_col = snap_col.push(
+                row![
+                    ui_text(snapshot_label(name))
+                        .size(13)
+                        .color(TEXT_MUTED)
+                        .width(Fill),
+                    ghost_button(
+                        "Restore",
+                        false,
+                        Some(Message::RestoreSnapshot(name.clone())),
+                    ),
+                ]
+                .spacing(SPACE_8)
+                .align_y(Alignment::Center),
+            );
+        }
+        body_col = body_col.push(Element::from(snap_col));
+    }
+    let body = scrollable(body_col).height(Fill);
 
     container(body)
         .width(RIGHT_WIDTH)
@@ -7126,6 +7448,15 @@ fn status_bar(app: &App) -> Element<'_, Message> {
             .size(12)
             .color(TEXT_MUTED)
             .width(Fill))
+        .push(ghost_button(
+            "Snapshot",
+            false,
+            if app.vault.is_some() {
+                Some(Message::TakeSnapshot)
+            } else {
+                None
+            },
+        ))
         .push(ui_text("local vault").size(12).color(TEXT_MUTED))
         .push(
             button(ui_text("Shortcuts").size(12))
@@ -9542,6 +9873,79 @@ mod tests {
         // No matches: no navigable rows.
         assert!(displayed_rows(&files, &collapsed, "zzzqqq").is_empty());
         assert_eq!(move_selection(&[], None, 1), None);
+    }
+
+    // -- snapshots (consolidated into single mod tests) --
+    #[test]
+    fn snapshot_label_formats_timestamp_and_drops_seconds() {
+        assert_eq!(snapshot_label("20261210-143022"), "2026-12-10 14:30");
+        assert_eq!(snapshot_label("19700101-000000"), "1970-01-01 00:00");
+    }
+
+    #[test]
+    fn snapshot_label_keeps_collision_suffix() {
+        assert_eq!(snapshot_label("20261210-143022-2"), "2026-12-10 14:30-2");
+        assert_eq!(snapshot_label("20261210-143022-12"), "2026-12-10 14:30-12");
+    }
+
+    #[test]
+    fn snapshot_label_passes_malformed_names_through() {
+        for bad in [
+            "",
+            "foo",
+            "20261210",
+            "20261210-1430",
+            "20261210_143022",
+            "2026121x-143022",
+            "20261210-143022-x",
+            "20261210-143022-",
+            "-2",
+            "2026-12-10 14:30",
+        ] {
+            assert_eq!(snapshot_label(bad), bad, "name {bad:?}");
+        }
+    }
+
+    // -- trash panel (consolidated into single mod tests) --
+    #[test]
+    fn trash_label_root_files() {
+        assert_eq!(trash_label("note.md"), ("note".to_string(), String::new()));
+        assert_eq!(
+            trash_label("note (2).md"),
+            ("note (2)".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn trash_label_nested_and_uniquified() {
+        assert_eq!(
+            trash_label("Projects/Rustanium (2).md"),
+            ("Rustanium (2)".to_string(), "Projects".to_string())
+        );
+        assert_eq!(
+            trash_label("a/b/c.MD"),
+            ("c".to_string(), "a/b".to_string())
+        );
+    }
+
+    #[test]
+    fn trash_label_without_extension() {
+        assert_eq!(trash_label("plain"), ("plain".to_string(), String::new()));
+        assert_eq!(
+            trash_label("x/plain"),
+            ("plain".to_string(), "x".to_string())
+        );
+        assert_eq!(
+            trash_label(".hidden.md"),
+            (".hidden".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn show_trash_hides_section_when_empty() {
+        assert!(!show_trash(0));
+        assert!(show_trash(1));
+        assert!(show_trash(5));
     }
 }
 
