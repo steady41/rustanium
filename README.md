@@ -39,6 +39,7 @@ When the app creates a brand-new vault directory, it adds `Welcome.md` and
 - [Opening an existing folder, including an Obsidian vault](docs/MIGRATION_GUIDE.md)
 - [Syncing a vault between machines](docs/SYNC_GUIDE.md) — there is no
   built-in sync; the vault folder is synced with external tools
+- [Platform support matrix](docs/SUPPORT_MATRIX.md) — Linux x86_64 is the only CI-verified platform
 
 ## Status
 
