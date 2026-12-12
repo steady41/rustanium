@@ -259,7 +259,7 @@ pub struct App {
     /// successful reindex (e.g. no vault open / scan failed).
     pub vault_stats: Option<VaultStats>,
     // Calendar mini-view: month currently shown (initialised from the
-    // UTC today via `today_ymd`) and dates that have a daily note.
+    // local today via `today_ymd`) and dates that have a daily note.
     // `daily_dates` is rebuilt in `reindex` from the scan ids via
     // `daily_date_of` (basename match anywhere in the vault).
     pub cal_year: i32,
@@ -1212,26 +1212,226 @@ fn daily_date_of(note_id: &str) -> Option<(i32, u32, u32)> {
     }
 }
 
-/// Today's date as `(year, month, day)` in **UTC** (see `today_id`).
-/// Extracted from `today_id` so the calendar can initialise its
-/// displayed month from the same clock reading logic (one definition
-/// of "today"; behaviour of `today_id` itself is unchanged).
-fn today_ymd() -> (i32, u32, u32) {
-    let days = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86_400) as i64)
-        .unwrap_or(0);
-    ymd_from_days(days)
+/// Pure UTC date for `unix_secs`: the fallback every platform path below
+/// degrades to when no local-time source is available, or it fails. This
+/// was the pre-local-date behaviour of `today_ymd`/`today_id` verbatim.
+fn utc_ymd(unix_secs: u64) -> (i32, u32, u32) {
+    ymd_from_days((unix_secs / 86_400) as i64)
 }
 
-/// Vault-root note id for "today": `YYYY-MM-DD.md` (Obsidian daily-note
-/// default). MVP uses the **UTC** date from `SystemTime`: std offers no local
-/// timezone offset and this patch adds no dependency (no chrono/time in
-/// tree). Near local midnight the UTC date can differ from the local date —
-/// switching to local time is a documented follow-up (see DAILY_NOTE.md).
-fn today_id() -> String {
-    let (y, m, d) = today_ymd();
+/// Range-check platform local parts `(year, month, day, hour, min, sec)`;
+/// out-of-range input (e.g. a negative `tm_mon` cast to `u32`) becomes
+/// `None` so callers take the UTC fallback instead of trusting garbage.
+#[cfg(any(unix, windows))]
+fn valid_local_parts(p: (i32, u32, u32, u32, u32, u32)) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    if (1..=12).contains(&p.1) && (1..=31).contains(&p.2) && p.3 <= 23 && p.4 <= 59 && p.5 <= 60 {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Unix `struct tm` mirror. Layout reasoning: glibc (Linux) and Darwin
+/// (macOS) `struct tm` both start with the same nine `int` fields
+/// (`tm_sec`..=`tm_isdst`, 36 bytes, stable by POSIX across both libcs),
+/// then continue with `long tm_gmtoff` + `const char *tm_zone`. We read
+/// only the first nine; the 64-byte opaque `_tail` exists solely so
+/// `localtime_r`'s writes to that trailing part fit (on 64-bit
+/// Linux/macOS `sizeof(struct tm) == 56`, tail included). Never read
+/// `_tail`, `tm_wday`, `tm_yday` or `tm_isdst` — hence `dead_code` allow.
+#[cfg(unix)]
+#[allow(dead_code)]
+// `align(8)`: glibc/Darwin `struct tm` is 8-aligned on 64-bit (its
+// `long`/pointer tail fields); mirror that so the stack buffer handed
+// to `localtime_r` is suitably aligned for those writes.
+#[repr(C, align(8))]
+struct TmLocal {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    tm_year: i32,
+    tm_wday: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
+    _tail: [u8; 64],
+}
+
+#[cfg(unix)]
+extern "C" {
+    // `time_t` is 64-bit on every supported Unix target (Linux/macOS
+    // 64-bit; this app ships 64-bit only), hence `i64` here.
+    fn localtime_r(timep: *const i64, result: *mut TmLocal) -> *mut TmLocal;
+}
+
+#[cfg(unix)]
+fn unix_local_parts(unix_secs: u64) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    let secs = i64::try_from(unix_secs).ok()?;
+    let mut tm = TmLocal {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        _tail: [0; 64],
+    };
+    // SAFETY: `secs` outlives the call; `tm` is a fully-initialised
+    // (zeroed) buffer at least as large as libc's `struct tm` on
+    // Linux/macOS (see layout note on `TmLocal`), and `localtime_r`
+    // (the `_r` variant) writes only into it and is thread-safe. The
+    // returned pointer is null-checked before any field is read; on
+    // success it equals `&mut tm` per POSIX. The first nine fields are
+    // identically laid out at the struct start by glibc and Darwin
+    // libc, so reading them through this mirror is sound regardless of
+    // the tail's exact shape.
+    let ret = unsafe { localtime_r(&secs, &mut tm) };
+    if ret.is_null() {
+        return None;
+    }
+    valid_local_parts((
+        tm.tm_year + 1900,
+        (tm.tm_mon + 1) as u32,
+        tm.tm_mday as u32,
+        tm.tm_hour as u32,
+        tm.tm_min as u32,
+        tm.tm_sec as u32,
+    ))
+}
+
+/// Windows `SYSTEMTIME`: eight `u16`s in Win32 order. Only the date/time
+/// fields are read; `w_day_of_week`/`w_milliseconds` are FFI-written.
+#[cfg(windows)]
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Default)]
+struct SystemTimeWin {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
+}
+
+/// Windows `FILETIME`: 100-ns intervals since 1601-01-01 (low/high u32s).
+#[cfg(windows)]
+#[allow(dead_code)]
+#[repr(C)]
+struct FileTimeWin {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+#[cfg(windows)]
+extern "system" {
+    // `GetLocalTime` was considered for this branch but takes no time
+    // input (it always reports *now*), so it cannot implement the
+    // `unix_secs` seam. `FileTimeToSystemTime` is the general primitive
+    // behind it (`GetLocalTime` == converting "now" through it): it
+    // converts an explicit FILETIME to local SYSTEMTIME. BOOL return.
+    fn FileTimeToSystemTime(
+        file_time: *const FileTimeWin,
+        system_time: *mut SystemTimeWin,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn windows_local_parts(unix_secs: u64) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    // FILETIME epoch (1601-01-01) is 11_644_473_600 s before the Unix epoch.
+    let intervals = unix_secs
+        .checked_add(11_644_473_600)?
+        .checked_mul(10_000_000)?;
+    let ft = FileTimeWin {
+        dw_low_date_time: intervals as u32,
+        dw_high_date_time: (intervals >> 32) as u32,
+    };
+    let mut st = SystemTimeWin::default();
+    // SAFETY: `ft`/`st` are valid, aligned and exclusively borrowed for
+    // the call; the API writes a full SYSTEMTIME into `st` on success
+    // (non-zero BOOL), and we read its fields only after that check
+    // (plus range validation in `valid_local_parts`).
+    let ok = unsafe { FileTimeToSystemTime(&ft, &mut st) };
+    if ok == 0 {
+        return None;
+    }
+    valid_local_parts((
+        st.w_year as i32,
+        st.w_month as u32,
+        st.w_day as u32,
+        st.w_hour as u32,
+        st.w_minute as u32,
+        st.w_second as u32,
+    ))
+}
+
+/// Platform local parts `(year, month, day, hour, minute, second)` for
+/// `unix_secs`, or `None` when this platform has no local source below
+/// (or the conversion failed) — callers then fall back to UTC. Std-only
+/// FFI, no new dependency on any platform (see LOCAL_DATE.md).
+#[cfg(unix)]
+fn local_parts_from_unix_secs(unix_secs: u64) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    unix_local_parts(unix_secs)
+}
+
+#[cfg(windows)]
+fn local_parts_from_unix_secs(unix_secs: u64) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    windows_local_parts(unix_secs)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_parts_from_unix_secs(_unix_secs: u64) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    None
+}
+
+/// Local date `(year, month, day)` for `unix_secs` — the testable seam:
+/// takes seconds explicitly (Unix honours them via `localtime_r`;
+/// Windows via FILETIME conversion), never reads the clock itself.
+fn today_ymd_local(unix_secs: u64) -> (i32, u32, u32) {
+    match local_parts_from_unix_secs(unix_secs) {
+        Some((y, m, d, _, _, _)) => (y, m, d),
+        None => utc_ymd(unix_secs),
+    }
+}
+
+/// Local time-of-day `(hour, minute, second)` for `unix_secs`; UTC
+/// fallback identical to the pre-local-date behaviour.
+fn local_hms(unix_secs: u64) -> (u32, u32, u32) {
+    match local_parts_from_unix_secs(unix_secs) {
+        Some((_, _, _, h, m, s)) => (h, m, s),
+        None => utc_hms(unix_secs),
+    }
+}
+
+/// Today's date as `(year, month, day)` in **local** time (UTC fallback
+/// where no local source exists — see `today_ymd_local`).
+/// Extracted from `today_id` so the calendar can initialise its
+/// displayed month from the same clock reading logic (one definition
+/// of "today").
+fn today_ymd() -> (i32, u32, u32) {
+    today_ymd_local(now_unix_secs())
+}
+
+/// Vault-root note id for the **local** today: `YYYY-MM-DD.md`
+/// (Obsidian daily-note default), from `SystemTime::now` via the local
+/// conversion above. Signature-stable successor to the old UTC
+/// `today_id` (the daily patch's documented limitation, fixed here).
+fn today_id_local() -> String {
+    let (y, m, d) = today_ymd_local(now_unix_secs());
     format!("{y:04}-{m:02}-{d:02}.md")
+}
+
+/// `today_id` kept under its original name/signature so existing
+/// callers (OpenToday handler, calendar highlight, later patches)
+/// get the local date without churn.
+fn today_id() -> String {
+    today_id_local()
 }
 
 /// Canonical daily-note template: vault-relative id of the one template
@@ -1241,7 +1441,8 @@ const DAILY_TEMPLATE_ID: &str = "Templates/Daily.md";
 
 /// Time-of-day `(hour, minute, second)` in UTC from seconds since the
 /// Unix epoch; wraps every 24h (date rollover is `ymd_from_days`' job).
-/// Pure and unit-tested. UTC because the daily patch is UTC throughout.
+/// Pure and unit-tested. This is the UTC fallback `local_hms` degrades
+/// to (and the exact pre-local-date `{{time}}` behaviour).
 fn hms_from_secs(secs: u64) -> (u32, u32, u32) {
     let day_secs = secs % 86_400;
     (
@@ -1249,6 +1450,13 @@ fn hms_from_secs(secs: u64) -> (u32, u32, u32) {
         ((day_secs % 3_600) / 60) as u32,
         (day_secs % 60) as u32,
     )
+}
+
+/// UTC time-of-day of `unix_secs` — named alias of `hms_from_secs` for
+/// the fallback paths above (kept distinct so tests/callers can say
+/// "UTC" explicitly next to `local_hms`).
+fn utc_hms(unix_secs: u64) -> (u32, u32, u32) {
+    hms_from_secs(unix_secs)
 }
 
 /// Current Unix time in seconds (0 before the epoch / on clock error,
@@ -1268,8 +1476,10 @@ fn now_unix_secs() -> u64 {
 ///   through unchanged);
 /// * `{{title}}` → `title` verbatim (for daily notes the caller passes
 ///   the same date stem; the helper stays generic);
-/// * `{{time}}` → `HH:MM:SS` **UTC** time-of-day of `now_unix_secs`
-///   (UTC limitation inherited from the daily patch's `today_id`).
+/// * `{{time}}` → `HH:MM:SS` **local** time-of-day of `now_unix_secs`
+///   (via `local_hms`; UTC fallback where no local source exists, which
+///   is the exact pre-local-date behaviour). `{{date}}` needs no change:
+///   it derives from `date_id`, already local via the `today_id` path.
 ///
 /// Tokens are exact: whitespace inside the braces is **not** trimmed, so
 /// `{{ date }}` is not a token. Unknown `{{...}}` tokens (and an
@@ -1281,7 +1491,7 @@ fn apply_template_vars(
     now_unix_secs: u64,
 ) -> String {
     let date = date_id.strip_suffix(".md").unwrap_or(date_id);
-    let (h, m, s) = hms_from_secs(now_unix_secs);
+    let (h, m, s) = local_hms(now_unix_secs);
     let time = format!("{h:02}:{m:02}:{s:02}");
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
@@ -4217,14 +4427,23 @@ mod tests {
 
     #[test]
     fn template_substitutes_all_three_vars() {
-        // 90061s = 1 day + 01:01:01 UTC.
+        // {{time}} is local now (LOCAL_DATE.md): expected value is
+        // derived from `local_hms` itself so this stays deterministic
+        // on any runner TZ, under the same lock the TZ-flipping test
+        // holds. `local_hms` correctness is asserted separately below;
+        // here we verify token plumbing (90061s = 1 day + 01:01:01 UTC).
+        let _guard = tz_test_lock();
+        let (th, tm, ts) = local_hms(90_061);
         let out = apply_template_vars(
             "# {{date}}\nTime {{time}} — {{title}}",
             "2026-12-10.md",
             "2026-12-10",
             90_061,
         );
-        assert_eq!(out, "# 2026-12-10\nTime 01:01:01 — 2026-12-10");
+        assert_eq!(
+            out,
+            format!("# 2026-12-10\nTime {th:02}:{tm:02}:{ts:02} — 2026-12-10")
+        );
         // Generic title: `title` is used verbatim, independent of date_id.
         let out = apply_template_vars(
             "{{title}} on {{date}}",
@@ -4248,13 +4467,21 @@ mod tests {
 
     #[test]
     fn template_repeated_tokens_all_replaced() {
+        // Local {{time}} (see template_substitutes_all_three_vars note).
+        let _guard = tz_test_lock();
+        let (th, tm, ts) = local_hms(3_661);
         let out = apply_template_vars(
             "{{date}} {{date}} {{time}} {{time}} {{title}}{{title}}",
             "2026-01-05.md",
             "2026-01-05",
-            3_661, // 01:01:01 UTC
+            3_661, // 01:01:01 UTC; local time-of-day varies by runner TZ
         );
-        assert_eq!(out, "2026-01-05 2026-01-05 01:01:01 01:01:01 2026-01-052026-01-05");
+        assert_eq!(
+            out,
+            format!(
+                "2026-01-05 2026-01-05 {th:02}:{tm:02}:{ts:02} {th:02}:{tm:02}:{ts:02} 2026-01-052026-01-05"
+            )
+        );
     }
 
     #[test]
@@ -4297,6 +4524,70 @@ mod tests {
         for (secs, expected) in cases {
             assert_eq!(hms_from_secs(secs), expected, "secs={secs}");
         }
+    }
+
+    // -- local date (LOCAL_DATE.md) ----------------------------------------
+    //
+    // UTC fallback is pure and asserted unconditionally. Unix local
+    // conversion is asserted only by steering the process TZ to fixed
+    // POSIX offsets (UTC0 / EST5 — POSIX TZ specs need no tzdata files)
+    // inside ONE test fn that holds `TZ_TEST_LOCK` for its whole
+    // duration and restores the original TZ afterwards. Tests that read
+    // local time (the two template tests above) take the same lock so
+    // they cannot race the TZ flip. `env::set_var` is a safe fn in
+    // edition 2021 (this crate); glibc/macOS `localtime_r` re-reads TZ,
+    // and we additionally call `tzset()` after each change to force a
+    // reload on libcs that cache it.
+
+    static TZ_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn tz_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TZ_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn utc_fallback_known_values() {
+        // 1796868000 = 2026-12-10T02:00:00Z (20797 days + 7200s; same
+        // day as the `ymd_from_days` table case above).
+        assert_eq!(utc_ymd(1_796_868_000), (2026, 12, 10));
+        assert_eq!(utc_ymd(0), (1970, 1, 1));
+        assert_eq!(utc_hms(1_796_868_000), (2, 0, 0));
+        assert_eq!(hms_from_secs(1_796_868_000), (2, 0, 0));
+    }
+
+    #[cfg(unix)]
+    fn set_tz_for_test(tz: &str) {
+        env::set_var("TZ", tz);
+        extern "C" {
+            fn tzset();
+        }
+        // SAFETY: `tzset` takes no arguments and touches only libc's
+        // global TZ state, which this test owns via `TZ_TEST_LOCK`.
+        unsafe { tzset() };
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn today_local_unix_tz_env_serial() {
+        let _guard = tz_test_lock();
+        let original = env::var_os("TZ");
+        let secs = 1_796_868_000; // 2026-12-10T02:00:00Z
+        set_tz_for_test("UTC0");
+        assert_eq!(today_ymd_local(secs), (2026, 12, 10));
+        assert_eq!(local_hms(secs), (2, 0, 0));
+        set_tz_for_test("EST5"); // POSIX fixed UTC-5: 2026-12-09 21:00 local
+        assert_eq!(today_ymd_local(secs), (2026, 12, 9));
+        assert_eq!(local_hms(secs), (21, 0, 0));
+        // Restore + reload so no later test observes the flipped TZ.
+        match &original {
+            Some(v) => env::set_var("TZ", v),
+            None => env::remove_var("TZ"),
+        }
+        extern "C" {
+            fn tzset();
+        }
+        // SAFETY: as in `set_tz_for_test`; lock still held.
+        unsafe { tzset() };
     }
 
     #[test]
