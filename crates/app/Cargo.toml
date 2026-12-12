@@ -17,5 +17,5 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 vault-core = { path = "../vault-core" }
 markdown-index = { path = "../markdown-index" }
 editor-preview = { path = "../editor-preview" }
-graph-view = { path = "../graph-view" }
+graph-view = { path = "../graph-view", features = ["png-export"] }
 switcher = { path = "../switcher" }

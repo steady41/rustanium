@@ -19,7 +19,8 @@ use editor_preview::{
     PreviewBlock,
 };
 use graph_view::{
-    local_graph_depth, node_index_by_id, ForceLayout, GraphData, GraphEvent, GraphNode, Viewport,
+    local_graph_depth, node_index_by_id, render_png_fitted, render_svg_fitted, ForceLayout,
+    GraphData, GraphEvent, GraphNode, Viewport,
 };
 use iced::keyboard::{
     self,
@@ -479,6 +480,12 @@ pub enum Message {
     ShowEditor,
     ShowGraph,
     SetGraphScope(GraphScope),
+    /// Export the graph as SVG (fitted 1280x960) via
+    /// `graph_view::render_svg_fitted` into the vault root.
+    ExportGraphSvg,
+    /// Export the graph as PNG (fitted 1280x960) via
+    /// `graph_view::render_png_fitted` (feature `png-export`).
+    ExportGraphPng,
     FocusSearch,
     SearchChanged(String),
     MoveSearchUp,
@@ -3487,6 +3494,41 @@ fn build_graph(app: &mut App) {
     app.graph_pan_last = None;
 }
 
+/// Pick the first free export filename: `want` itself, else
+/// `"<stem> {n}.<ext>"` for n = 2..=100 (`"graph-export 2.svg"`, …).
+/// Returns `None` when all 100 candidates exist (exhaustion sentinel;
+/// the handler turns it into a failure status). `exists` is injected so
+/// the naming logic is pure/unit-testable; it receives bare filenames
+/// (no separators — callers pass a plain constant name, and `vault.save`
+/// re-checks traversal on the result regardless).
+fn unique_export_id<F: Fn(&str) -> bool>(want: &str, exists: F) -> Option<String> {
+    if !exists(want) {
+        return Some(want.to_string());
+    }
+    let (stem, ext) = match want.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, ext),
+        _ => (want, ""),
+    };
+    for n in 2..=100u32 {
+        let candidate = if ext.is_empty() {
+            format!("{stem} {n}")
+        } else {
+            format!("{stem} {n}.{ext}")
+        };
+        if !exists(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Whether the graph export buttons are enabled (factored for tests):
+/// a graph has been built and the vault has notes. The handlers repeat
+/// the guard against cloned state and report why when it fails.
+fn graph_export_enabled(has_data: bool, has_layout: bool, has_files: bool) -> bool {
+    has_data && has_layout && has_files
+}
+
 // ---------------------------------------------------------------------------
 // Update
 // ---------------------------------------------------------------------------
@@ -3603,6 +3645,86 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 build_graph(app);
             } else {
                 app.graph_dirty = true;
+            }
+        }
+        Message::ExportGraphSvg => {
+            // Fitted export (not the live viewport): the handler does not
+            // know the real pane size, and the app viewport was fitted to
+            // an assumed pane box — threading it into a 1280x960 canvas
+            // would misplace/clip the graph. `render_svg_fitted` fits the
+            // finite positions to 1280x960 with Auto labels and no
+            // background (its API takes no SvgExportOptions, so the
+            // theme canvas surface SURFACE_CANVAS #22242B is not used
+            // here; a viewport-threaded export can adopt it later).
+            // Data/layout are cloned so the save below cannot borrow-conflict
+            // with the status updates (export is a rare manual action).
+            let guard = (
+                app.vault.clone(),
+                app.graph_data.clone(),
+                app.graph_layout.clone(),
+            );
+            match guard {
+                (Some(vault), Some(data), Some(layout)) if !data.nodes.is_empty() => {
+                    let degrees = app.graph_degrees.clone();
+                    let svg = render_svg_fitted(&data, &layout, &degrees, 1280, 960);
+                    let root = app.vault_path.clone();
+                    match unique_export_id("graph-export.svg", |name| root.join(name).exists()) {
+                        Some(dest) => match vault.save(&dest, &svg) {
+                            Ok(()) => app.status = format!("exported: {dest}"),
+                            Err(e) => app.status = format!("export failed: {e}"),
+                        },
+                        None => {
+                            app.status =
+                                "export failed: graph-export.svg already exists".to_string()
+                        }
+                    }
+                }
+                _ => app.status = "open the graph first to export it".to_string(),
+            }
+        }
+        Message::ExportGraphPng => {
+            // Mirrors ExportGraphSvg (same fitted rationale), with two
+            // contract differences, both verified in their source patches:
+            // - `render_png_fitted` returns Result<_, ExportError>, and
+            //   ExportError has a manual Display impl (graph-view
+            //   export.rs), so `{e}` is the right format.
+            // - Filename uniquification is owned by
+            //   `vault.save_bytes_unique(want, bytes) -> io::Result<NoteId>`
+            //   (vault-core): it tries `want`, then " 1", " 2", ... (cap
+            //   1000) and returns the actual id used. Pre-uniquifying here
+            //   with `unique_export_id` (the SVG helper: starts at " 2",
+            //   cap 100) would double-number files, so this handler
+            //   deliberately does not call it. Note the resulting naming
+            //   asymmetry vs SVG exports ("graph-export 1.png" vs
+            //   "graph-export 2.svg") — accepted, harmonizing the vault
+            //   helper is a follow-up.
+            // Labels render via graph-view's shared system font database
+            // (landed with the png-export feature); the first PNG export
+            // in a process may stall briefly on font loading, on this
+            // (UI) thread.
+            let guard = (
+                app.vault.clone(),
+                app.graph_data.clone(),
+                app.graph_layout.clone(),
+            );
+            match guard {
+                (Some(vault), Some(data), Some(layout)) if !data.nodes.is_empty() => {
+                    let degrees = app.graph_degrees.clone();
+                    match render_png_fitted(&data, &layout, &degrees, 1280, 960) {
+                        Ok(png) => {
+                            // `NoteId` is `String` in vault-core, so the
+                            // want-id must be an owned String (its tests
+                            // call `&"assets/paste.png".to_string()`).
+                            let want_id = "graph-export.png".to_string();
+                            match vault.save_bytes_unique(&want_id, &png) {
+                                Ok(actual) => app.status = format!("exported: {actual}"),
+                                Err(e) => app.status = format!("export failed: {e}"),
+                            }
+                        }
+                        Err(e) => app.status = format!("export failed: {e}"),
+                    }
+                }
+                _ => app.status = "open the graph first to export it".to_string(),
             }
         }
         Message::FocusSearch => {
@@ -5446,6 +5568,27 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                         .is_some()
                         .then_some(Message::SetGraphScope(GraphScope::Local)),
                 ));
+            // No download/export icon asset exists in assets/icons/
+            // (file-text is already the Local-scope/sidebar note icon,
+            // and graph would duplicate the neighbour), so text-only
+            // ghost_button: it shares the neighbours'
+            // theme::nav_button_style + padding. Disabled
+            // (on_press_maybe None) until a graph exists.
+            let enabled = graph_export_enabled(
+                app.graph_data.is_some(),
+                app.graph_layout.is_some(),
+                !app.files.is_empty(),
+            );
+            buttons = buttons.push(ghost_button(
+                "Export SVG",
+                false,
+                enabled.then_some(Message::ExportGraphSvg),
+            ));
+            buttons = buttons.push(ghost_button(
+                "Export PNG",
+                false,
+                enabled.then_some(Message::ExportGraphPng),
+            ));
         }
         let title_bar = pane_grid::TitleBar::new(
             row![ui_text(title).size(14).color(TEXT_PRIMARY).width(Fill), buttons]
@@ -8439,5 +8582,77 @@ mod single_instance_tests {
         let text = std::fs::read_to_string(&lock).expect("lock file readable");
         assert_eq!(parse_lock_pid(&text), Some(424242));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod graph_export_tests {
+    use super::{graph_export_enabled, unique_export_id};
+    use std::collections::HashSet;
+
+    fn taken(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn export_id_free_name_passes_through() {
+        let set = taken(&[]);
+        assert_eq!(
+            unique_export_id("graph-export.svg", |n| set.contains(n)),
+            Some("graph-export.svg".to_string())
+        );
+    }
+
+    #[test]
+    fn export_id_suffixes_from_two() {
+        let set = taken(&["graph-export.svg"]);
+        assert_eq!(
+            unique_export_id("graph-export.svg", |n| set.contains(n)),
+            Some("graph-export 2.svg".to_string())
+        );
+        let set = taken(&["graph-export.svg", "graph-export 2.svg"]);
+        assert_eq!(
+            unique_export_id("graph-export.svg", |n| set.contains(n)),
+            Some("graph-export 3.svg".to_string())
+        );
+    }
+
+    #[test]
+    fn export_id_reaches_100_then_exhausts() {
+        let mut names: HashSet<String> = taken(&["graph-export.svg"]);
+        for n in 2..100u32 {
+            names.insert(format!("graph-export {n}.svg"));
+        }
+        // Base + 2..=99 taken: 100 is the last free candidate.
+        assert_eq!(
+            unique_export_id("graph-export.svg", |n| names.contains(n)),
+            Some("graph-export 100.svg".to_string())
+        );
+        names.insert("graph-export 100.svg".to_string());
+        // All 100 candidates taken: exhaustion sentinel.
+        assert_eq!(
+            unique_export_id("graph-export.svg", |n| names.contains(n)),
+            None
+        );
+    }
+
+    #[test]
+    fn export_id_without_extension_suffixes_bare_stem() {
+        let set = taken(&["graph-export"]);
+        assert_eq!(
+            unique_export_id("graph-export", |n| set.contains(n)),
+            Some("graph-export 2".to_string())
+        );
+    }
+
+    #[test]
+    fn graph_export_enabled_truth_table() {
+        // Enabled only with a built graph in a non-empty vault; every
+        // missing piece leaves both export buttons inert.
+        assert!(graph_export_enabled(true, true, true));
+        assert!(!graph_export_enabled(false, true, true));
+        assert!(!graph_export_enabled(true, false, true));
+        assert!(!graph_export_enabled(true, true, false));
+        assert!(!graph_export_enabled(false, false, false));
     }
 }
