@@ -9002,7 +9002,10 @@ mod tests {
             .any(|r| matches!(r, TreeRow::Folder { path, depth: 1 } if path == "a/b")));
         assert!(rows
             .iter()
-            .any(|r| matches!(r, TreeRow::File { id, depth: 2 } if id == "a/b/deep/c.md")));
+            .any(|r| matches!(r, TreeRow::Folder { path, depth: 2 } if path == "a/b/deep")));
+        assert!(rows
+            .iter()
+            .any(|r| matches!(r, TreeRow::File { id, depth: 3 } if id == "a/b/deep/c.md")));
     }
 
     // -- tree keyboard navigation (consolidated into single mod tests) --
