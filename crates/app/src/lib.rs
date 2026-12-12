@@ -45,6 +45,7 @@ use theme::{
 const LEFT_WIDTH: f32 = 240.0;
 const RIGHT_WIDTH: f32 = 260.0;
 const SEARCH_ID: iced::widget::Id = iced::widget::Id::new("rustanium-search");
+const FIND_ID: iced::widget::Id = iced::widget::Id::new("rustanium-find");
 const EDITOR_ID: iced::widget::Id = iced::widget::Id::new("rustanium-editor");
 const GOTO_ID: iced::widget::Id = iced::widget::Id::new("rustanium-goto");
 const GRAPH_MIN_SCALE: f32 = 0.05;
@@ -214,6 +215,15 @@ pub enum CenterMode {
     Graph,
 }
 
+/// One find-in-note match position: 0-based line, and byte column within
+/// the line in the *original* text (directly usable as the `column` of
+/// `text_editor::Position`, which is a byte index — see `jump_to_match`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatchPos {
+    pub line: usize,
+    pub byte_col: usize,
+}
+
 /// Application state. Flat by design; later waves add fields here.
 pub struct App {
     pub show_left: bool,
@@ -298,6 +308,13 @@ pub struct App {
     /// per-keystroke `refresh_derived` does not rescan all texts;
     /// cleared by `reindex` (texts/backlinks may have changed).
     pub unlinked_for: Option<String>,
+    // Find in note (Ctrl+F). `find_*` prefix is deliberate: distinct from
+    // the quick-switcher `search_*` state and the palette patch's names.
+    pub find_open: bool,
+    pub find_query: String,
+    pub find_matches: Vec<MatchPos>,
+    /// Index into `find_matches` of the current match.
+    pub find_index: usize,
     // Editor font zoom (Ctrl+= / Ctrl+- / Ctrl+0), session-persistent only.
     // TODO(settings): persist via the settings file once a font-size key
     // exists there; do not add ad-hoc persistence.
@@ -379,6 +396,11 @@ pub enum Message {
     RenameCurrent,
     DeleteCurrent,
     EditorAction(text_editor::Action),
+    ToggleFind,
+    FindChanged(String),
+    FindNext,
+    FindPrev,
+    FindClose,
     EditorMouseMoved(Point),
     EditorContextMenuRequest,
     ContextMenuCut,
@@ -500,6 +522,10 @@ pub fn new() -> App {
         current_headings: Vec::new(),
         current_unlinked: Vec::new(),
         unlinked_for: None,
+        find_open: false,
+        find_query: String::new(),
+        find_matches: Vec::new(),
+        find_index: 0,
         editor_font_size: EDITOR_FONT_DEFAULT,
         current_heading_infos: Vec::new(),
         search_query: String::new(),
@@ -2164,6 +2190,11 @@ fn refresh_derived(app: &mut App) {
     app.preview_blocks = render_preview(&text);
     let parsed = parse_note(&text);
     app.current_headings = parsed.headings.clone();
+    // Single recompute site for find matches: refresh_derived runs on
+    // open_note, external reload, rename/delete reloads and every
+    // effective edit, so find state stays in sync with the buffer
+    // without touching each of those call sites.
+    apply_find_matches(app, &text);
     // `heading_infos` is parallel to `headings` once the heading-lines
     // patch is applied to markdown-index. Fallback (should not happen
     // then): if infos are missing but titles exist, derive positions by
@@ -2198,6 +2229,95 @@ fn refresh_derived(app: &mut App) {
             app.unlinked_for = None;
         }
     }
+}
+
+/// Pure find-in-note search over `text`, line by line. Returns one
+/// [`MatchPos`] per non-overlapping occurrence, in document order.
+///
+/// Case semantics mirror the editor highlighter overlay
+/// (`editor_preview::MarkdownSettings::query`): **ASCII-case-insensitive
+/// only** — both sides folded with `to_ascii_lowercase`, which preserves
+/// byte lengths/offsets, so `byte_col` is exact in the original text
+/// (and a valid `text_editor::Position.column`). Non-ASCII characters
+/// must match exactly; full Unicode folding is deliberately not done
+/// (see the highlighter docs for the byte-length rationale).
+/// Empty query yields no matches.
+fn find_in_text(text: &str, query: &str) -> Vec<MatchPos> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let needle = query.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for (line_no, line) in text.lines().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        for (byte_col, _) in lower.match_indices(&needle) {
+            // Valid needle occurrences in valid UTF-8 land on char
+            // boundaries; guard anyway so byte_col stays cursor-safe.
+            if line.is_char_boundary(byte_col) {
+                out.push(MatchPos {
+                    line: line_no,
+                    byte_col,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Recompute `find_matches` (+ clamp `find_index`) from `text`, when the
+/// find bar is open. No-op while closed (matches are recomputed on open
+/// and on query change).
+fn apply_find_matches(app: &mut App, text: &str) {
+    if !app.find_open {
+        return;
+    }
+    if app.find_query.is_empty() {
+        app.find_matches.clear();
+        app.find_index = 0;
+        return;
+    }
+    app.find_matches = find_in_text(text, &app.find_query);
+    app.find_index = if app.find_matches.is_empty() {
+        0
+    } else {
+        app.find_index.min(app.find_matches.len() - 1)
+    };
+}
+
+/// Recompute find matches from the current editor buffer (query-change
+/// and bar-open paths, where no fresh `text` clone is already at hand).
+fn recompute_find_matches(app: &mut App) {
+    let text = app.content.text();
+    apply_find_matches(app, &text);
+}
+
+/// Move the editor cursor to the current find match and switch to Editor
+/// mode so the match is visible. Jump API (iced 0.14, verified against
+/// vendored sources + the outline-jump patch's research):
+/// `text_editor::Content::move_to(Cursor { position: Position { line,
+/// column }, selection })` is the only absolute-position API — there is
+/// no `Action::MoveTo` variant — and `Position.column` is a byte index
+/// (cosmic-text `Cursor.index` is the first-byte index in the line),
+/// matching [`MatchPos::byte_col`] exactly. Reveal-on-move (viewport
+/// scrolling to an off-screen cursor) is **not** documented for
+/// `move_to`; manual QA must confirm a far-below-the-fold match scrolls
+/// into view — if it does not, the fallback is a relative
+/// `Action::Scroll { lines }` computed from `content.cursor()`.
+fn jump_to_match(app: &mut App) {
+    let Some(m) = app.find_matches.get(app.find_index).copied() else {
+        return;
+    };
+    if m.line >= app.content.line_count() {
+        return;
+    }
+    app.center = CenterMode::Editor;
+    app.content.move_to(text_editor::Cursor {
+        position: text_editor::Position {
+            line: m.line,
+            column: m.byte_col,
+        },
+        selection: None,
+    });
 }
 
 /// Best-effort positions for `headings` (titles only) by scanning `text`
@@ -2974,6 +3094,47 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.search_focused = true;
             task = iced::widget::operation::focus(SEARCH_ID);
         }
+        Message::ToggleFind => {
+            app.find_open = !app.find_open;
+            if app.find_open {
+                // Opening may happen in any center mode; the jump (not
+                // the bar) is what switches to Editor mode.
+                app.find_index = 0;
+                recompute_find_matches(app);
+                jump_to_match(app);
+                task = iced::widget::operation::focus(FIND_ID);
+            } else {
+                // Keep the query for a later reopen; drop matches.
+                app.find_matches.clear();
+                app.find_index = 0;
+            }
+        }
+        Message::FindChanged(query) => {
+            app.find_query = query;
+            if app.find_open {
+                app.find_index = 0;
+                recompute_find_matches(app);
+                jump_to_match(app);
+            }
+        }
+        Message::FindNext => {
+            if app.find_open && !app.find_matches.is_empty() {
+                app.find_index = (app.find_index + 1) % app.find_matches.len();
+                jump_to_match(app);
+            }
+        }
+        Message::FindPrev => {
+            if app.find_open && !app.find_matches.is_empty() {
+                let len = app.find_matches.len();
+                app.find_index = (app.find_index + len - 1) % len;
+                jump_to_match(app);
+            }
+        }
+        Message::FindClose => {
+            app.find_open = false;
+            app.find_matches.clear();
+            app.find_index = 0;
+        }
         Message::SearchChanged(query) => {
             app.tag_filter = None;
             app.search_query = query;
@@ -3075,14 +3236,21 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ClearSearch => {
             // Escape precedence (subscription maps Escape here
             // unconditionally; gating lives in update): shortcuts
-            // overlay (prelude above) > goto bar > zen (only when the
-            // quick search is NOT active) > context menu > search.
-            // (A future find/replace bar slots goto > replace > find >
-            // zen > context > search.)
+            // overlay (prelude above) > goto bar > find bar > zen
+            // (only when the quick search is NOT active) > context
+            // menu > search. (The replace bar, when it lands, slots
+            // between goto and find: goto > replace > find > zen >
+            // context > search.)
             let search_active = app.search_focused && !app.search_query.is_empty();
             if app.goto_open {
                 app.goto_open = false;
                 task = iced::widget::operation::focus(EDITOR_ID);
+            } else if app.find_open {
+                // An open find bar consumes the first Escape; only
+                // then does Escape clear the switcher.
+                app.find_open = false;
+                app.find_matches.clear();
+                app.find_index = 0;
             } else if app.zen && !search_active {
                 app.zen = false;
             } else if app.context_menu.is_some() {
@@ -3679,6 +3847,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                         if c.eq_ignore_ascii_case("o") && !modifiers.shift() {
                             return Some(Message::FocusSearch);
                         }
+                        if c.eq_ignore_ascii_case("f") && !modifiers.shift() {
+                            return Some(Message::ToggleFind);
+                        }
                         if c.eq_ignore_ascii_case("n") && !modifiers.shift() {
                             return Some(Message::CreateNote);
                         }
@@ -3778,6 +3949,19 @@ pub fn subscription(app: &App) -> Subscription<Message> {
                     return None;
                 }
                 if let Key::Named(named) = key.as_ref() {
+                    // Shift+Enter = previous find match. Plain Enter is
+                    // deliberately *not* handled here: the find input's
+                    // `on_submit` publishes FindNext for it. Gating on
+                    // find_open happens in `update` (this closure must
+                    // stay non-capturing, see the NOTE above). Known
+                    // caveat: iced's text_input submits on *any* Enter
+                    // (incl. Shift+Enter), so a Shift+Enter with the find
+                    // input focused may also publish FindNext — verify
+                    // in QA; if both fire, drop `on_submit` and handle
+                    // plain Enter here instead (one-line change).
+                    if *named == Named::Enter && modifiers.shift() {
+                        return Some(Message::FindPrev);
+                    }
                     return match named {
                         Named::ArrowUp => Some(Message::MoveSearchUp),
                         Named::ArrowDown => Some(Message::MoveSearchDown),
@@ -4446,7 +4630,11 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                         .on_action(Message::EditorAction)
                         .highlight_with::<MarkdownHighlighter>(
                             MarkdownSettings {
-                                query: None,
+                                query: if app.find_open && !app.find_query.is_empty() {
+                                    Some(app.find_query.clone())
+                                } else {
+                                    None
+                                },
                                 unresolved: std::collections::HashSet::new(),
                                 highlight_word: None,
                             },
@@ -4493,6 +4681,15 @@ fn center_pane(app: &App) -> Element<'_, Message> {
             body
         };
 
+        // Find bar: bottom row of the center pane, under whichever body
+        // (editor/preview/graph, incl. goto wrap) is showing; jumps
+        // switch to Editor.
+        let body: Element<'_, Message> = if app.find_open {
+            column![body, find_bar(app)].height(Fill).into()
+        } else {
+            body
+        };
+
         pane_grid::Content::new(body).title_bar(title_bar)
     })
     .width(Fill)
@@ -4518,6 +4715,38 @@ fn goto_bar(app: &App) -> Element<'_, Message> {
             .width(Fill),
         ghost_button("Jump", false, Some(Message::GotoSubmit)),
         ghost_button("Close", false, Some(Message::ToggleGoto)),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(SPACE_8)
+    .padding([SPACE_4, SPACE_8])
+    .into()
+}
+
+/// Bottom-of-pane find bar (Ctrl+F): query input, `{current}/{total}`
+/// label (or "No matches"), Prev/Next/Close buttons. Enter in the input
+/// submits as FindNext (`on_submit`); Shift+Enter goes to FindPrev via
+/// the keyboard subscription; Escape closes via ClearSearch precedence.
+fn find_bar(app: &App) -> Element<'_, Message> {
+    let total = app.find_matches.len();
+    let label = if app.find_query.is_empty() {
+        String::new()
+    } else if total == 0 {
+        "No matches".to_string()
+    } else {
+        format!("{}/{}", app.find_index + 1, total)
+    };
+    row![
+        text_input("Find in note…", &app.find_query)
+            .id(FIND_ID)
+            .on_input(Message::FindChanged)
+            .on_submit(Message::FindNext)
+            .style(theme::search_style)
+            .padding([SPACE_4, SPACE_12])
+            .width(Fill),
+        text(label).size(13).color(TEXT_MUTED),
+        ghost_button("Prev", false, Some(Message::FindPrev)),
+        ghost_button("Next", false, Some(Message::FindNext)),
+        ghost_button("Close", false, Some(Message::FindClose)),
     ]
     .align_y(Alignment::Center)
     .spacing(SPACE_8)
@@ -6444,6 +6673,59 @@ mod tests {
     fn visible_unlinked_empty_and_zero_cap() {
         assert_eq!(visible_unlinked(&[], 20), (0, 0));
         assert_eq!(visible_unlinked(&["a.md".to_string()], 0), (0, 1));
+    }
+
+    // -- find in note (consolidated into single mod tests) --
+    fn pos(line: usize, byte_col: usize) -> MatchPos {
+        MatchPos { line, byte_col }
+    }
+
+    #[test]
+    fn find_basic_positions_across_lines() {
+        let text = "foo\nBar foo\nFOO foo";
+        assert_eq!(
+            find_in_text(text, "foo"),
+            vec![pos(0, 0), pos(1, 4), pos(2, 0), pos(2, 4)]
+        );
+    }
+
+    #[test]
+    fn find_is_ascii_insensitive_but_non_ascii_exact() {
+        // Same limitation as the highlighter overlay (shared semantics):
+        // ASCII letters fold, non-ASCII must match byte-for-byte.
+        let text = "café CAFÉ Cafe";
+        // Query "CAFÉ" folds to "cafÉ": hits only the É word (byte 6).
+        assert_eq!(find_in_text(text, "CAFÉ"), vec![pos(0, 6)]);
+        // Query "cafe" hits only the ASCII word at byte 12.
+        assert_eq!(find_in_text(text, "cafe"), vec![pos(0, 12)]);
+    }
+
+    #[test]
+    fn find_byte_col_is_in_original_text_bytes() {
+        // "café" = 3 ASCII bytes + 2-byte é, so "foo" starts at byte 5.
+        assert_eq!(find_in_text("caféfoo", "foo"), vec![pos(0, 5)]);
+    }
+
+    #[test]
+    fn find_empty_query_and_no_match() {
+        assert!(find_in_text("foo foo", "").is_empty());
+        assert!(find_in_text("foo", "bar").is_empty());
+        assert!(find_in_text("foo", "a much longer query").is_empty());
+        assert!(find_in_text("", "foo").is_empty());
+    }
+
+    #[test]
+    fn find_non_overlapping_left_to_right() {
+        assert_eq!(find_in_text("aaaa", "aa"), vec![pos(0, 0), pos(0, 2)]);
+    }
+
+    #[test]
+    fn find_handles_crlf_line_endings() {
+        // lines() strips the \r; byte cols are within-line offsets.
+        assert_eq!(
+            find_in_text("a foo\r\nfoo bar", "foo"),
+            vec![pos(0, 2), pos(1, 0)]
+        );
     }
 }
 
