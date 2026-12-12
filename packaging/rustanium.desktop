@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Rustanium
+Comment=Fast local notes (markdown vaults)
+Exec=rustanium %F
+Icon=rustanium
+Categories=Office;Utility;
+Terminal=false
+StartupWMClass=rustanium
