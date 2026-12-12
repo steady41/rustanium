@@ -5812,9 +5812,10 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
 
     // Tree row buttons below use padding [SPACE_8, SPACE_8]: one token
     // step airier vertically than the inspector note_button pattern
-    // ([SPACE_4, SPACE_8], kept there for long lists). The tree is a
-    // Fill-height scrollable, so taller rows don't squeeze the
-    // calendar/tags sections below it.
+    // ([SPACE_4, SPACE_8], kept there for long lists). Tree, calendar
+    // and tags share one Fill-height scrollable (assembled below), so
+    // taller rows lengthen that scroll instead of squeezing fixed
+    // sections — on short windows calendar/tags sit below the fold.
     let mut files_col = column![].spacing(SPACE_4).padding([SPACE_8, SPACE_12]);
     if filtering && match_count == 0 {
         files_col = files_col.push(text("No files match").size(13).color(TEXT_MUTED));
@@ -5970,6 +5971,23 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
     parts = parts.push(filter_row.padding([0.0, SPACE_12]));
 
     let has_current = app.current_id.is_some();
+    // One scroll column for tree + calendar + tags (UI screenshot
+    // audit L1): the scrollable is Fill (the only flexible part of
+    // `parts`), its content column is Shrink so sections pack from
+    // the top at natural height on tall windows and calendar/tags
+    // move below the fold on short ones instead of squeezing the
+    // tree. Dropdown, filter, Files header and Rename/Delete stay
+    // pinned in `parts`. Tag browser hidden entirely when the vault
+    // has no tags (unlike the inspector Tags placeholder): an empty
+    // vault sidebar should not spend scroll length on it.
+    let mut scroll_col = iced::widget::Column::new()
+        .spacing(SPACE_8)
+        .height(Shrink)
+        .push(Element::from(files_col));
+    scroll_col = scroll_col.push(calendar_view(app));
+    if !app.all_tags_list.is_empty() {
+        scroll_col = scroll_col.push(tags_sidebar_view(app));
+    }
     parts = parts
         .push(
             row![
@@ -5983,16 +6001,7 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
             .spacing(SPACE_8)
             .padding([SPACE_8, SPACE_12]),
         )
-        .push(scrollable(files_col).height(Fill))
-        // Calendar mini-view below the file tree, above Rename/Delete.
-        .push(calendar_view(app));
-    // Tag browser below the calendar, above Rename/Delete. Hidden
-    // entirely when the vault has no tags (unlike the inspector Tags
-    // section, which shows a tags placeholder): an empty vault
-    // sidebar should not spend fixed height on a dead section.
-    if !app.all_tags_list.is_empty() {
-        parts = parts.push(tags_sidebar_view(app));
-    }
+        .push(scrollable(scroll_col).height(Fill));
     parts = parts.push(
             row![
                 icon_ghost_button(
