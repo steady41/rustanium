@@ -14,4 +14,4 @@ members = [
 # iced::advanced (editor-preview's text highlighter trait), "canvas"
 # gates iced::widget::canvas (graph-view), "smol" provides the
 # iced::time::every executor backend without tokio.
-iced = { version = "0.14", features = ["advanced", "canvas", "smol"] }
+iced = { version = "0.14", features = ["advanced", "canvas", "smol", "svg"] }

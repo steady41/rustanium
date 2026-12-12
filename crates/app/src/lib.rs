@@ -24,7 +24,7 @@ use iced::keyboard::{
     key::{Code, Named, Physical},
     Key,
 };
-use iced::widget::{button, column, container, mouse_area, pane_grid, row, scrollable, stack, text, text_editor, text_input};
+use iced::widget::{button, column, container, mouse_area, pane_grid, row, scrollable, stack, svg, text, text_editor, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Fill, Point, Shrink, Size, Subscription, Task, Theme};
 use markdown_index::{find_unlinked_mentions, parse_note, HeadingInfo, Index, NoteId, ParsedNote, VaultStats};
 use switcher::{rank, search_contents, Candidate, PaletteState, RecentNotes, ScoredCandidate, SearchHit};
@@ -54,6 +54,25 @@ const GRAPH_MIN_SCALE: f32 = 0.05;
 const GRAPH_MAX_SCALE: f32 = 8.0;
 const SEARCH_MAX_RESULTS: usize = 8;
 const SEARCH_HIT_MAX_RESULTS: usize = 8;
+
+// Embedded icons (assets/icons/, from design-assets/icons/ — see
+// DESIGN_WIRING.md). include_bytes! yields &'static [u8], satisfying
+// svg::Handle::from_memory(impl Into<Cow<'static, [u8]>>).
+const ICON_PANEL_LEFT: &[u8] = include_bytes!("../assets/icons/panel-left.svg");
+const ICON_PANEL_RIGHT: &[u8] = include_bytes!("../assets/icons/panel-right.svg");
+const ICON_SEARCH: &[u8] = include_bytes!("../assets/icons/search.svg");
+const ICON_PLUS: &[u8] = include_bytes!("../assets/icons/plus.svg");
+const ICON_PENCIL: &[u8] = include_bytes!("../assets/icons/pencil.svg");
+const ICON_TRASH: &[u8] = include_bytes!("../assets/icons/trash.svg");
+const ICON_GRAPH: &[u8] = include_bytes!("../assets/icons/graph.svg");
+const ICON_EYE: &[u8] = include_bytes!("../assets/icons/eye.svg");
+const ICON_CODE_BRACKETS: &[u8] = include_bytes!("../assets/icons/code-brackets.svg");
+const ICON_FILE_TEXT: &[u8] = include_bytes!("../assets/icons/file-text.svg");
+const ICON_FOLDER: &[u8] = include_bytes!("../assets/icons/folder.svg");
+const ICON_CHEVRON_DOWN: &[u8] = include_bytes!("../assets/icons/chevron-down.svg");
+const ICON_CHEVRON_RIGHT: &[u8] = include_bytes!("../assets/icons/chevron-right.svg");
+const ICON_X: &[u8] = include_bytes!("../assets/icons/x.svg");
+
 /// Note texts longer than this are still parsed/indexed for links and
 /// tags, but their text is not retained for content search (memory bound;
 /// oversized notes are simply absent from `search_contents` results).
@@ -4544,12 +4563,49 @@ fn palette_overlay(app: &App) -> Element<'_, Message> {
         .into()
 }
 
+/// Text with the UI font pinned. (main.rs also registers it as the
+/// default font; pinning per-widget keeps these surfaces correct
+/// even if that registration moves. Editor font is untouched.)
+fn ui_text<'a>(content: impl Into<String>) -> iced::widget::Text<'a> {
+    text(content.into()).font(theme::ui_font())
+}
+
+/// A 16px icon. Tint via the svg Style color filter: the source SVGs
+/// use stroke="currentColor" and iced's wgpu svg renderer overrides
+/// the rasterised RGB with this color wherever alpha > 0.
+fn icon(bytes: &'static [u8], color: Color) -> svg::Svg<'static> {
+    svg::Svg::new(svg::Handle::from_memory(bytes))
+        .width(16)
+        .height(16)
+        .style(move |_, _| svg::Style { color: Some(color) })
+}
+
 fn ghost_button<'a>(
     label: impl Into<String>,
     selected: bool,
     on_press: Option<Message>,
 ) -> iced::widget::Button<'a, Message> {
-    button(text(label.into()).size(13))
+    button(ui_text(label).size(13))
+        .style(theme::nav_button_style(selected))
+        .padding([SPACE_4, SPACE_8])
+        .on_press_maybe(on_press)
+}
+
+/// Like `ghost_button`, with a leading icon beside the label. An
+/// empty label renders the icon alone (create-note "+" replacement).
+fn icon_ghost_button<'a>(
+    label: impl Into<String>,
+    icon_bytes: &'static [u8],
+    selected: bool,
+    on_press: Option<Message>,
+) -> iced::widget::Button<'a, Message> {
+    let label = label.into();
+    let tint = if selected { TEXT_PRIMARY } else { TEXT_MUTED };
+    let mut content = row![icon(icon_bytes, tint)].align_y(Alignment::Center);
+    if !label.is_empty() {
+        content = content.push(ui_text(label).size(13)).spacing(SPACE_4);
+    }
+    button(content)
         .style(theme::nav_button_style(selected))
         .padding([SPACE_4, SPACE_8])
         .on_press_maybe(on_press)
@@ -4597,19 +4653,48 @@ fn top_bar(app: &App) -> Element<'_, Message> {
         weight: iced::font::Weight::Bold,
         ..iced::Font::DEFAULT
     });
+    // Leading search icon: TextInput::icon takes a font glyph (char +
+    // font), not an Svg, so compose row![icon, input] instead. The
+    // clear (x) button reuses the existing ClearSearch message and
+    // only renders while the query is non-empty.
+    let mut search_row = row![
+        icon(ICON_SEARCH, TEXT_MUTED),
+        text_input("Search notes…", &app.search_query)
+            .id(SEARCH_ID)
+            .on_input(Message::SearchChanged)
+            .on_submit(Message::OpenSearchSelected)
+            .style(theme::search_style)
+            .font(theme::ui_font())
+            .padding([SPACE_8, SPACE_12])
+            .width(Fill),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(SPACE_4);
+    if !app.search_query.is_empty() {
+        search_row = search_row.push(
+            button(icon(ICON_X, TEXT_MUTED))
+                .style(theme::nav_button_style(false))
+                .padding([SPACE_4, SPACE_4])
+                .on_press(Message::ClearSearch),
+        );
+    }
     container(
         row![
-            ghost_button("Files", app.show_left, Some(Message::ToggleLeft)),
-            brand,
-            text_input("Search notes…", &app.search_query)
-                .id(SEARCH_ID)
-                .on_input(Message::SearchChanged)
-                .on_submit(Message::OpenSearchSelected)
-                .style(theme::search_style)
-                .padding([SPACE_8, SPACE_12])
-                .width(Fill),
-            ghost_button("Inspector", app.show_right, Some(Message::ToggleRight)),
-        ]
+            icon_ghost_button(
+            "Files",
+            ICON_PANEL_LEFT,
+            app.show_left,
+            Some(Message::ToggleLeft)
+        ),
+        brand,
+        search_row,
+        icon_ghost_button(
+            "Inspector",
+            ICON_PANEL_RIGHT,
+            app.show_right,
+            Some(Message::ToggleRight)
+        ),
+    ]
         .align_y(Alignment::Center)
         .spacing(SPACE_16)
         .height(44)
@@ -4772,26 +4857,59 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
     for row in tree_rows(app) {
         match row {
             TreeRow::Folder { path, depth } => {
-                let arrow = if app.collapsed.contains(&path) { ">" } else { "v" };
-                let label = format!(
-                    "{}{} {}",
-                    "  ".repeat(depth),
-                    arrow,
-                    file_label(&path)
-                );
+                let chevron = if app.collapsed.contains(&path) {
+                    ICON_CHEVRON_RIGHT
+                } else {
+                    ICON_CHEVRON_DOWN
+                };
+                // Indent string unchanged; the "v"/">" characters are
+                // replaced by the chevron icon.
+                let label = format!("{}{}", "  ".repeat(depth), file_label(&path));
                 files_col = files_col.push(
-                    ghost_button(label, false, Some(Message::ToggleFolder(path))).width(Fill),
+                    button(
+                        row![
+                            icon(chevron, TEXT_MUTED),
+                            icon(ICON_FOLDER, TEXT_MUTED),
+                            ui_text(label).size(13).width(Fill),
+                        ]
+                        .align_y(Alignment::Center)
+                        .spacing(SPACE_4),
+                    )
+                    .width(Fill)
+                    .style(theme::nav_button_style(false))
+                    .padding([SPACE_4, SPACE_8])
+                    .on_press(Message::ToggleFolder(path)),
                 );
             }
             TreeRow::File { id, depth } => {
                 let selected = app.current_id.as_deref() == Some(id.as_str());
                 let label = format!("{}{}", "  ".repeat(depth), file_label(&id));
+                let tint = if selected { TEXT_PRIMARY } else { TEXT_MUTED };
+                // Selected file row only: 3px accent bar instead of
+                // the full ACCENT_SOFT fill (style(false) below). The
+                // bar slot is always reserved (transparent when
+                // unselected) so row labels don't shift on selection.
+                let bar = container("").width(3).height(Fill).style(move |_| {
+                    if selected {
+                        theme::selection_bar_style()
+                    } else {
+                        container::Style::default()
+                    }
+                });
                 files_col = files_col.push(
-                    button(text(label).size(13).width(Fill))
-                        .width(Fill)
-                        .style(theme::nav_button_style(selected))
-                        .padding([SPACE_4, SPACE_8])
-                        .on_press(Message::OpenFile(id)),
+                    button(
+                        row![
+                            bar,
+                            icon(ICON_FILE_TEXT, tint),
+                            ui_text(label).size(13).color(tint).width(Fill),
+                        ]
+                        .align_y(Alignment::Center)
+                        .spacing(SPACE_4),
+                    )
+                    .width(Fill)
+                    .style(theme::nav_button_style(false))
+                    .padding([SPACE_4, SPACE_8])
+                    .on_press(Message::OpenFile(id)),
                 );
             }
         }
@@ -4820,7 +4938,7 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                         format!("{label} ({id})")
                     };
                     dropdown = dropdown.push(
-                        button(text(label).size(13).width(Fill))
+                        button(ui_text(label).size(13).width(Fill))
                             .width(Fill)
                             .style(theme::nav_button_style(selected))
                             .padding([SPACE_4, SPACE_8])
@@ -4840,8 +4958,8 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
                     dropdown = dropdown.push(
                         button(
                             column![
-                                text(hit.snippet.clone()).size(13).width(Fill),
-                                text(meta).size(12).color(TEXT_MUTED),
+                                ui_text(hit.snippet.clone()).size(13).width(Fill),
+                                ui_text(meta).size(12).color(TEXT_MUTED),
                             ]
                             .spacing(SPACE_4),
                         )
@@ -4862,7 +4980,7 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
             row![
                 section_header("Files"),
                 text("").width(Fill),
-                ghost_button("+", false, Some(Message::CreateNote)),
+                icon_ghost_button("", ICON_PLUS, false, Some(Message::CreateNote)),
                 // Text-only for now; calendar.svg icon is a design-pass follow-up.
                 ghost_button("Today", false, Some(Message::OpenToday)),
             ]
@@ -4882,13 +5000,15 @@ fn left_sidebar(app: &App) -> Element<'_, Message> {
     }
     parts = parts.push(
             row![
-                ghost_button(
+                icon_ghost_button(
                     "Rename",
+                    ICON_PENCIL,
                     false,
                     has_current.then_some(Message::RenameCurrent)
                 ),
-                ghost_button(
+                icon_ghost_button(
                     "Delete",
+                    ICON_TRASH,
                     false,
                     has_current.then_some(Message::DeleteCurrent)
                 ),
@@ -5017,22 +5137,30 @@ fn center_pane(app: &App) -> Element<'_, Message> {
             .clone()
             .unwrap_or_else(|| "No note open".to_string());
         let buttons = row![
-            ghost_button("Editor", app.center == CenterMode::Editor, Some(Message::ShowEditor)),
-            ghost_button(
+            icon_ghost_button(
+                "Editor",
+                ICON_CODE_BRACKETS,
+                app.center == CenterMode::Editor,
+                Some(Message::ShowEditor)
+            ),
+            icon_ghost_button(
                 "Preview",
+                ICON_EYE,
                 app.center == CenterMode::Preview,
                 Some(Message::TogglePreview)
             ),
-            ghost_button("Graph", app.center == CenterMode::Graph, Some(Message::ShowGraph)),
+            icon_ghost_button(
+                "Graph",
+                ICON_GRAPH,
+                app.center == CenterMode::Graph,
+                Some(Message::ShowGraph)
+            ),
         ]
         .spacing(SPACE_8);
         let title_bar = pane_grid::TitleBar::new(
-            row![
-                text(title).size(14).color(TEXT_PRIMARY).width(Fill),
-                buttons
-            ]
-            .spacing(SPACE_16)
-            .align_y(Alignment::Center),
+            row![ui_text(title).size(14).color(TEXT_PRIMARY).width(Fill), buttons]
+                .spacing(SPACE_16)
+                .align_y(Alignment::Center),
         );
 
         // No note open (deleted current note, or an empty vault):
@@ -5048,14 +5176,14 @@ fn center_pane(app: &App) -> Element<'_, Message> {
                     &app.graph_degrees,
                     app.graph_viewport,
                 ),
-                _ => text("No graph yet — add notes and link them with [[…]]")
+                _ => ui_text("No graph yet — add notes and link them with [[…]]")
                     .size(14)
                     .color(TEXT_MUTED)
                     .into(),
             },
             CenterMode::Preview => {
                 if app.current_id.is_none() {
-                    text("Open a note from Files to preview it")
+                    ui_text("Open a note from Files to preview it")
                         .size(14)
                         .color(TEXT_MUTED)
                         .into()
@@ -5256,7 +5384,7 @@ fn find_bar(app: &App) -> Element<'_, Message> {
 }
 
 fn section_header(title: impl Into<String>) -> Element<'static, Message> {
-    text(title.into().to_uppercase())
+    ui_text(title.into().to_uppercase())
         .size(12)
         .color(TEXT_MUTED)
         .font(iced::Font {
@@ -5267,7 +5395,7 @@ fn section_header(title: impl Into<String>) -> Element<'static, Message> {
 }
 
 fn note_button<'a>(id: &str, selected: bool) -> iced::widget::Button<'a, Message> {
-    button(text(file_label(id)).size(13).width(Fill))
+    button(ui_text(file_label(id)).size(13).width(Fill))
         .width(Fill)
         .style(theme::nav_button_style(selected))
         .padding([SPACE_4, SPACE_8])
@@ -5277,7 +5405,7 @@ fn note_button<'a>(id: &str, selected: bool) -> iced::widget::Button<'a, Message
 /// Like `note_button`, but with a caller-provided label (stats lists
 /// show the note stem plus a count). Click opens the note.
 fn stats_note_button<'a>(id: &str, label: String) -> iced::widget::Button<'a, Message> {
-    button(text(label).size(13).width(Fill))
+    button(ui_text(label).size(13).width(Fill))
         .width(Fill)
         .style(theme::nav_button_style(false))
         .padding([SPACE_4, SPACE_8])
@@ -5306,9 +5434,9 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
 
     let mut back_col = column![section_header("Backlinks")].spacing(SPACE_8);
     if current.is_none() {
-        back_col = back_col.push(text("Open a note from Files to see its backlinks").size(13).color(TEXT_MUTED));
+        back_col = back_col.push(ui_text("Open a note from Files to see its backlinks").size(13).color(TEXT_MUTED));
     } else if backlinks.is_empty() {
-        back_col = back_col.push(text("None yet — link to this note from another note with [[…]]").size(13).color(TEXT_MUTED));
+        back_col = back_col.push(ui_text("None yet — link to this note from another note with [[…]]").size(13).color(TEXT_MUTED));
     } else {
         for id in &backlinks {
             back_col = back_col.push(note_button(id, false));
@@ -5327,15 +5455,15 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
     }
     if hidden > 0 {
         unlinked_col =
-            unlinked_col.push(text(format!("+{hidden} more")).size(12).color(TEXT_MUTED));
+            unlinked_col.push(ui_text(format!("+{hidden} more")).size(12).color(TEXT_MUTED));
     }
 
     let mut out_col = column![section_header("Outgoing links")].spacing(SPACE_8);
     if current.is_none() {
         out_col =
-            out_col.push(text("Open a note from Files to see its links").size(13).color(TEXT_MUTED));
+            out_col.push(ui_text("Open a note from Files to see its links").size(13).color(TEXT_MUTED));
     } else if outgoing.is_empty() {
-        out_col = out_col.push(text("None yet — link to another note with [[…]]").size(13).color(TEXT_MUTED));
+        out_col = out_col.push(ui_text("None yet — link to another note with [[…]]").size(13).color(TEXT_MUTED));
     } else {
         for id in &outgoing {
             out_col = out_col.push(note_button(id, false));
@@ -5372,7 +5500,7 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
     let mut tags_col = column![section_header("Tags")].spacing(SPACE_8);
     let all_tags = app.index.all_tags();
     if all_tags.is_empty() {
-        tags_col = tags_col.push(text("None yet — add a #tag in any note").size(13).color(TEXT_MUTED));
+        tags_col = tags_col.push(ui_text("None yet — add a #tag in any note").size(13).color(TEXT_MUTED));
     } else {
         for (tag, notes) in &all_tags {
             tags_col = tags_col.push(
@@ -5389,9 +5517,9 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
     let mut outline_col = column![section_header("Outline")].spacing(SPACE_8);
     if current.is_none() {
         outline_col =
-            outline_col.push(text("Open a note from Files to see its outline").size(13).color(TEXT_MUTED));
+            outline_col.push(ui_text("Open a note from Files to see its outline").size(13).color(TEXT_MUTED));
     } else if app.current_heading_infos.is_empty() {
-        outline_col = outline_col.push(text("None yet — start a heading with # in this note").size(13).color(TEXT_MUTED));
+        outline_col = outline_col.push(ui_text("None yet — start a heading with # in this note").size(13).color(TEXT_MUTED));
     } else {
         for info in &app.current_heading_infos {
             // Indent by ATX level: (level-1)*8px on top of the base
@@ -5399,7 +5527,7 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
             let indent = SPACE_8 * f32::from(info.level.saturating_sub(1));
             outline_col = outline_col.push(
                 button(
-                    text(format!("- {}", info.title))
+                    ui_text(format!("- {}", info.title))
                         .size(13)
                         .color(TEXT_PRIMARY)
                         .width(Fill),
@@ -5599,20 +5727,25 @@ fn status_bar(app: &App) -> Element<'_, Message> {
     };
 
     let mut bar = row![
-        text(vault_name).size(12).color(TEXT_MUTED),
-        text(format!("{} notes", app.files.len())).size(12).color(TEXT_MUTED),
-        text(format!("{words} words")).size(12).color(TEXT_MUTED),
-        text(ln_col).size(12).color(TEXT_MUTED),
+        ui_text(vault_name).size(12).color(TEXT_MUTED),
+        ui_text(format!("{} notes", app.files.len()))
+            .size(12)
+            .color(TEXT_MUTED),
+        ui_text(format!("{words} words")).size(12).color(TEXT_MUTED),
+        ui_text(ln_col).size(12).color(TEXT_MUTED),
     ];
     if let Some(sel) = sel_label {
-        bar = bar.push(text(sel).size(12).color(TEXT_MUTED));
+        bar = bar.push(ui_text(sel).size(12).color(TEXT_MUTED));
     }
     let bar = bar
-        .push(text(state_text).size(12).color(state_color))
-        .push(text(app.status.clone()).size(12).color(TEXT_MUTED).width(Fill))
-        .push(text("local vault").size(12).color(TEXT_MUTED))
+        .push(ui_text(state_text).size(12).color(state_color))
+        .push(ui_text(app.status.clone())
+            .size(12)
+            .color(TEXT_MUTED)
+            .width(Fill))
+        .push(ui_text("local vault").size(12).color(TEXT_MUTED))
         .push(
-            button(text("Shortcuts").size(12))
+            button(ui_text("Shortcuts").size(12))
                 .style(theme::nav_button_style(false))
                 .padding([SPACE_4, SPACE_8])
                 .on_press(Message::ToggleShortcuts),

@@ -38,6 +38,9 @@ fn main() -> iced::Result {
         .theme(app::theme)
         .subscription(app::subscription)
         .window(window_settings())
+        .font(include_bytes!("../assets/fonts/InterVariable.ttf"))
+        .font(include_bytes!("../assets/fonts/JetBrainsMono.ttf"))
+        .default_font(app::theme::ui_font())
         .run()
 }
 
