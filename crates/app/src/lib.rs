@@ -449,6 +449,13 @@ pub struct App {
     // Quick switcher.
     pub search_query: String,
     pub search_focused: bool,
+    /// Tracked physical Ctrl state for Ctrl+click link opening: iced
+    /// mouse events carry no modifiers, so this is fed by
+    /// `ModifiersChanged` in `subscription` (`CtrlStateChanged`) and
+    /// reset on window blur (`FlushSave` arm — a release delivered
+    /// while unfocused can be missed and would stick this at true).
+    /// The Ctrl+. chord does not read it.
+    pub ctrl_down: bool,
     // Goto-line bar (Ctrl+G). Errors for invalid input go to the shared
     // `status` field (existing convention), so no error field is needed.
     pub goto_open: bool,
@@ -484,6 +491,11 @@ pub struct App {
     /// the right-press message carries no position, so the menu opens
     /// at this most-recent move position.
     pub editor_mouse_pos: Option<Point>,
+    /// Drag latch set after a Ctrl+click successfully navigates: the
+    /// `Drag` actions belonging to that same press would otherwise
+    /// perform against the newly opened note. Cleared by the next
+    /// editor `Click` (a new press owns the next drag sequence).
+    pub suppress_next_editor_drag: bool,
     /// Last known window size (window resize events), for clamping.
     pub window_size: Option<Size>,
 }
@@ -568,6 +580,11 @@ pub enum Message {
     WindowResized(Size),
     /// Open the link under the editor cursor (Ctrl+. chord / button).
     OpenLinkAtCursor,
+    /// `keyboard::Event::ModifiersChanged` from `subscription`: tracks
+    /// the physical Ctrl key so the `EditorAction(Click)` arm can tell
+    /// a Ctrl+click from a plain click (mouse events carry no
+    /// modifiers in iced 0.14).
+    CtrlStateChanged(bool),
     /// Ctrl+G / goto-bar Close button: toggle the goto-line bar.
     ToggleGoto,
     GotoChanged(String),
@@ -770,6 +787,7 @@ pub fn new() -> App {
         current_goal: None,
         search_query: String::new(),
         search_focused: false,
+        ctrl_down: false,
         goto_open: false,
         goto_query: String::new(),
         replace_open: false,
@@ -786,6 +804,7 @@ pub fn new() -> App {
         graph_scope: GraphScope::Global,
         context_menu: None,
         editor_mouse_pos: None,
+        suppress_next_editor_drag: false,
         window_size: None,
         graph_data: None,
         graph_layout: None,
@@ -3057,40 +3076,54 @@ fn open_note(app: &mut App, id: &str) -> bool {
     }
 }
 
-/// Open the link under the editor cursor, if any. Operates on the editor
+/// Whether an editor action should additionally open the link at the
+/// (post-`perform`) cursor: only a fresh mouse press (`Action::Click`)
+/// while Ctrl is tracked down. Plain clicks, drags, edits and scrolls
+/// never open — they keep their stock caret/selection behaviour.
+fn ctrl_click_should_open(ctrl_down: bool, is_click: bool) -> bool {
+    ctrl_down && is_click
+}
+
+/// Open the link under the editor cursor, if any. Shared by the Ctrl+.
+/// chord and by Ctrl+click in the editor (there the preceding
+/// `perform(Action::Click)` has already placed the cursor on the
+/// clicked glyph via the widget's own hit-test). Operates on the editor
 /// `Content` regardless of center mode (its cursor state exists in Preview
 /// mode too); on a successful resolve it switches to Editor mode and opens
 /// the target via `open_note` (save-before-switch semantics included).
 /// No link / fenced line: status "no link at cursor". Unresolvable target:
 /// status "unresolved link: <target>". `position.column` is a BYTE index
 /// (cosmic-text cursor index passthrough — see docs in link_at).
-fn open_link_at_cursor(app: &mut App) {
+/// Returns true iff a note was actually opened (the Ctrl+click caller
+/// uses this to latch drag suppression for the rest of that press).
+fn open_link_at_cursor(app: &mut App) -> bool {
     let Some(current) = app.current_id.clone() else {
         app.status = "no link at cursor".to_string();
-        return;
+        return false;
     };
     let pos = app.content.cursor().position;
     let text = app.content.text();
     let lines: Vec<&str> = text.lines().collect();
     let Some(&line_text) = lines.get(pos.line) else {
         app.status = "no link at cursor".to_string();
-        return;
+        return false;
     };
     if line_in_fence(&lines, pos.line) {
         app.status = "no link at cursor".to_string();
-        return;
+        return false;
     }
     let Some(target_raw) = link_at(line_text, pos.column) else {
         app.status = "no link at cursor".to_string();
-        return;
+        return false;
     };
     match app.index.resolve(&current, &target_raw) {
         Some(id) => {
             app.center = CenterMode::Editor;
-            open_note(app, &id);
+            open_note(app, &id)
         }
         None => {
             app.status = format!("unresolved link: {target_raw}");
+            false
         }
     }
 }
@@ -4366,7 +4399,23 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             // No-current trap guard: with no note open, edit actions
             // are ignored entirely so dirty can never get stuck set
             // with nothing to save (which would block every switch).
-            if app.current_id.is_some() {
+            // Record click-ness before `perform` consumes the action:
+            // after performing a Click the editor's own hit-test has
+            // placed the cursor on the clicked glyph, so a Ctrl+click
+            // can reuse `open_link_at_cursor` with no coordinate math.
+            // A fresh Click also clears the drag latch left by a
+            // previous Ctrl+click navigation (a new press owns the
+            // next drag sequence).
+            let is_click = matches!(action, text_editor::Action::Click(_));
+            let is_drag = matches!(action, text_editor::Action::Drag(_));
+            if is_click {
+                app.suppress_next_editor_drag = false;
+            }
+            if is_drag && app.suppress_next_editor_drag {
+                // Swallow: this Drag belongs to the press that just
+                // navigated away via Ctrl+click; performing it would
+                // move the cursor in the newly opened note.
+            } else if app.current_id.is_some() {
                 let before = app.content.text();
                 // List continuation intercepts Enter BEFORE perform (the
                 // app applies actions itself, so substitution is clean):
@@ -4400,6 +4449,17 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                     app.dirty = true;
                     app.last_edit = Some(Instant::now());
                     refresh_derived(app);
+                }
+                // Ctrl+click: `perform` above already hit-tested the
+                // press and parked the cursor on the clicked glyph, so
+                // the shared at-cursor opener needs no (x, y) mapping.
+                // Plain clicks skip this entirely (caret placement only;
+                // selection/cursor behaviour unchanged). Only a
+                // successful navigation latches drag suppression.
+                if ctrl_click_should_open(app.ctrl_down, is_click)
+                    && open_link_at_cursor(app)
+                {
+                    app.suppress_next_editor_drag = true;
                 }
             }
         }
@@ -4444,8 +4504,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::OpenLinkAtCursor => {
-            open_link_at_cursor(app);
+            // The opened/not result only matters to the Ctrl+click
+            // caller (drag latch); the chord ignores it.
+            let _ = open_link_at_cursor(app);
         }
+        Message::CtrlStateChanged(down) => app.ctrl_down = down,
         Message::EditorMouseMoved(pos) => {
             app.editor_mouse_pos = Some(pos);
         }
@@ -4530,6 +4593,13 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             // when clean. CloseRequested never reaches update under
             // the default exit_on_close_request=true — see
             // SAVE_FLUSH.md for the vetoable-close follow-up.
+            // Blur is also exactly when a Ctrl release can be missed
+            // (released while unfocused), so resync the tracked
+            // modifier flag here: a stuck `ctrl_down` would make the
+            // next plain click open a link. The next real
+            // `ModifiersChanged` re-syncs it if Ctrl is genuinely
+            // still held on return.
+            app.ctrl_down = false;
             if should_flush(app.dirty, app.current_id.is_some(), app.external_changed) {
                 save_current(app);
             } else if app.dirty && app.current_id.is_some() && app.external_changed {
@@ -4723,6 +4793,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
 /// physical key code; mapping in `zoom_action_for`),
 /// Ctrl+Shift+. zen toggle (ported binding — Ctrl+. is link-at-cursor;
 /// see the porting note in `subscription`).
+/// Ctrl+click in the editor opens the link at the clicked position
+/// (modifier state tracked via `ModifiersChanged` → `CtrlStateChanged`;
+/// the editor's post-`perform` cursor does the hit-testing).
 /// Also tracks window resizes (context-menu clamping) from startup.
 /// PollVault every 500ms while a vault is open; AutosaveTick every
 /// 200ms while dirty; graph Tick every 16ms only while the graph is
@@ -4734,6 +4807,12 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     // focused flag happens in `update`, not here.
     let mut subs: Vec<Subscription<Message>> = vec![keyboard::listen().filter_map(|event| {
         match event {
+            // Mouse events carry no modifiers in iced 0.14, so the
+            // physical Ctrl state for Ctrl+click is tracked here and
+            // read by the EditorAction arm. (Blur resync: `FlushSave`.)
+            keyboard::Event::ModifiersChanged(modifiers) => {
+                Some(Message::CtrlStateChanged(modifiers.control()))
+            }
             keyboard::Event::KeyPressed {
                 key,
                 physical_key,
@@ -7363,6 +7442,17 @@ mod tests {
         let lines = ["~~~", "x", "~~~", "y"];
         assert!(line_in_fence(&lines, 1));
         assert!(!line_in_fence(&lines, 3));
+    }
+
+    #[test]
+    fn ctrl_click_should_open_only_for_ctrl_press() {
+        // Ctrl+click (fresh press with tracked Ctrl) opens the link.
+        assert!(ctrl_click_should_open(true, true));
+        // Plain click never opens: stock caret placement/selection.
+        assert!(!ctrl_click_should_open(false, true));
+        // Ctrl held but not a fresh Click (drag/edit/scroll): no open.
+        assert!(!ctrl_click_should_open(true, false));
+        assert!(!ctrl_click_should_open(false, false));
     }
 
     // -- session restore (consolidated from session-restore.patch's
