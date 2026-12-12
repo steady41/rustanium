@@ -38,7 +38,7 @@ pub const LABEL_DEGREE: usize = 8;
 
 /// Edge stroke colour (RGBA floats in [0, 1]). Shared with the SVG
 /// exporter (`crate::export`) so canvas and export cannot drift.
-pub const EDGE_STROKE_RGBA: (f32, f32, f32, f32) = (0.55, 0.60, 0.75, 0.35);
+pub const EDGE_STROKE_RGBA: (f32, f32, f32, f32) = (0.55, 0.60, 0.75, 0.65);
 /// Base node fill colour (RGB floats in [0, 1]), shared with `crate::export`.
 pub const NODE_FILL_RGB: (f32, f32, f32) = (0.36, 0.56, 0.88);
 /// Hovered/dragged node fill colour (RGB floats in [0, 1]).
@@ -412,7 +412,7 @@ where
         let positions = self.layout.positions();
 
         // Edges first (under the nodes). GraphData edges are unweighted,
-        // so alpha is a constant 0.35 here; weighted edges would map
+        // so alpha is a constant 0.65 here; weighted edges would map
         // weight -> alpha at exactly this spot.
         let edge_stroke = Stroke {
             style: Style::Solid(Color::from_rgba(
@@ -596,6 +596,15 @@ mod tests {
     #[test]
     fn click_threshold_is_6px() {
         assert_eq!(CLICK_THRESHOLD_PX, 6.0);
+    }
+
+    #[test]
+    fn edge_stroke_rgba_pins_a11y_r9_alpha() {
+        // A11Y R9: edges carry connection information, so the stroke
+        // composited over SURFACE_CANVAS (#22242B) must reach 3:1
+        // (WCAG 1.4.11). alpha 0.35 was 1.84:1; 0.65 is 3.15:1
+        // (minimum passing alpha ~0.622). RGB unchanged.
+        assert_eq!(EDGE_STROKE_RGBA, (0.55, 0.60, 0.75, 0.65));
     }
 
     #[test]
