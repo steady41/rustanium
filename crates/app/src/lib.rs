@@ -3817,8 +3817,11 @@ fn goto_bar(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-fn section_header(title: &str) -> Element<'_, Message> {
-    text(title.to_uppercase()).size(12).color(TEXT_MUTED).into()
+fn section_header(title: impl Into<String>) -> Element<'static, Message> {
+    text(title.into().to_uppercase())
+        .size(12)
+        .color(TEXT_MUTED)
+        .into()
 }
 
 fn note_button<'a>(id: &str, selected: bool) -> iced::widget::Button<'a, Message> {
@@ -3879,7 +3882,7 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
     // is settled by the integrator once the other inspector
     // section patches (stats/trash/unlinked/...) land.
     let mut unresolved_col =
-        column![section_header(&format!("Unresolved ({})", app.unresolved_total))]
+        column![section_header(format!("Unresolved ({})", app.unresolved_total))]
             .spacing(SPACE_8);
     for (source, target) in app.unresolved_links.iter().take(UNRESOLVED_DISPLAY_CAP) {
         unresolved_col = unresolved_col.push(
@@ -5198,6 +5201,37 @@ mod tests {
         let (visible, hidden) = take_tag_rows(&at_expanded, true);
         assert_eq!(visible.len(), 200);
         assert_eq!(hidden, 0); // no "+N more" line at exactly 200
+    }
+
+    // -- cluster5 test helpers (consolidated; from the original
+    // unresolved-dashboard / content-search patches, whose separate
+    // test mods the combined patch flattened without their helpers) --
+    fn fixture_index() -> Index {
+        // A links [[Missing]] (broken) and [[B]] (resolves);
+        // B links [[Missing]] and [[Ghost]] (both broken);
+        // C is clean (links [[A]], resolves).
+        let mut index = Index::default();
+        for (id, text) in [
+            ("A.md", "# A\nSee [[Missing]] and [[B]].\n"),
+            ("B.md", "# B\n[[Missing]] then [[Ghost]].\n"),
+            ("C.md", "# C\nClean link to [[A]].\n"),
+        ] {
+            let parsed = parse_note(text);
+            index.upsert(&id.to_string(), &parsed);
+        }
+        index
+    }
+
+    fn hit(id: &str, line_no: usize, snippet: &str) -> SearchHit {
+        SearchHit {
+            id: id.to_string(),
+            line_no,
+            snippet: snippet.to_string(),
+        }
+    }
+
+    fn note(id: &str) -> DropdownItem {
+        DropdownItem::Note(id.to_string())
     }
 
     // -- unresolved dashboard (consolidated into single mod tests) --
