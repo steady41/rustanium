@@ -7141,6 +7141,11 @@ fn find_bar(app: &App) -> Element<'_, Message> {
     } else {
         format!("{}/{}", app.find_index + 1, total)
     };
+    // Layout: rows are width(Fill) so the Fill inputs absorb pane
+    // width (counter/buttons keep intrinsic size and stay inside the
+    // pane on narrow windows); ghost buttons use the compact
+    // [SPACE_4, SPACE_4] padding (search clear button) to pay for
+    // the SPACE_12 bar inset borrowed from goto_bar.
     let main_row = row![
         text_input("Find in note…", &app.find_query)
             .id(FIND_ID)
@@ -7150,11 +7155,12 @@ fn find_bar(app: &App) -> Element<'_, Message> {
             .padding([SPACE_4, SPACE_12])
             .width(Fill),
         text(label).size(13).color(TEXT_MUTED),
-        ghost_button("Prev", false, Some(Message::FindPrev)),
-        ghost_button("Next", false, Some(Message::FindNext)),
-        ghost_button("Close", false, Some(Message::FindClose)),
+        ghost_button("Prev", false, Some(Message::FindPrev)).padding([SPACE_4, SPACE_4]),
+        ghost_button("Next", false, Some(Message::FindNext)).padding([SPACE_4, SPACE_4]),
+        ghost_button("Close", false, Some(Message::FindClose)).padding([SPACE_4, SPACE_4]),
     ]
     .align_y(Alignment::Center)
+    .width(Fill)
     .spacing(SPACE_8);
     if app.replace_open {
         let has_match = !app.find_matches.is_empty();
@@ -7172,21 +7178,25 @@ fn find_bar(app: &App) -> Element<'_, Message> {
                     "Replace",
                     false,
                     has_match.then_some(Message::ReplaceCurrent)
-                ),
+                )
+                .padding([SPACE_4, SPACE_4]),
                 ghost_button(
                     "Replace All",
                     false,
                     has_match.then_some(Message::ReplaceAll)
-                ),
+                )
+                .padding([SPACE_4, SPACE_4]),
             ]
             .align_y(Alignment::Center)
+            .width(Fill)
             .spacing(SPACE_8),
         ]
+        .width(Fill)
         .spacing(SPACE_4)
-        .padding([SPACE_4, SPACE_8])
+        .padding([SPACE_4, SPACE_12])
         .into()
     } else {
-        main_row.padding([SPACE_4, SPACE_8]).into()
+        main_row.padding([SPACE_4, SPACE_12]).into()
     }
 }
 
