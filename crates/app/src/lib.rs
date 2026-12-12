@@ -26,7 +26,7 @@ use iced::keyboard::{
 };
 use iced::widget::{button, column, container, mouse_area, pane_grid, row, scrollable, stack, text, text_editor, text_input};
 use iced::{Alignment, Color, Element, Fill, Point, Size, Subscription, Task, Theme};
-use markdown_index::{parse_note, HeadingInfo, Index, NoteId, ParsedNote, VaultStats};
+use markdown_index::{find_unlinked_mentions, parse_note, HeadingInfo, Index, NoteId, ParsedNote, VaultStats};
 use switcher::{rank, search_contents, Candidate, PaletteState, RecentNotes, SearchHit};
 use vault_core::{Vault, VaultEvent};
 
@@ -55,6 +55,8 @@ const SEARCH_HIT_MAX_RESULTS: usize = 8;
 /// tags, but their text is not retained for content search (memory bound;
 /// oversized notes are simply absent from `search_contents` results).
 const MAX_TEXT_BYTES: usize = 512 * 1024;
+/// Max unlinked-mention rows shown in the inspector (rest is "+N more").
+const UNLINKED_MAX_SHOWN: usize = 20;
 /// Max unresolved-link rows stored for the inspector dashboard
 /// (the true total is counted separately for the "+N more" row).
 const UNRESOLVED_CAP: usize = 200;
@@ -288,6 +290,14 @@ pub struct App {
     pub external_changed: bool,
     pub preview_blocks: Vec<PreviewBlock>,
     pub current_headings: Vec<String>,
+    // wave4-cluster6 unlinked-panel zone (own zone; Esc ladder untouched — panel adds no Message/Esc handling):
+    /// Notes that plain-mention the open note without linking it
+    /// (`find_unlinked_mentions`, refreshed in `refresh_derived`).
+    pub current_unlinked: Vec<String>,
+    /// Owner id `current_unlinked` was computed for. Cache key so the
+    /// per-keystroke `refresh_derived` does not rescan all texts;
+    /// cleared by `reindex` (texts/backlinks may have changed).
+    pub unlinked_for: Option<String>,
     // Editor font zoom (Ctrl+= / Ctrl+- / Ctrl+0), session-persistent only.
     // TODO(settings): persist via the settings file once a font-size key
     // exists there; do not add ad-hoc persistence.
@@ -488,6 +498,8 @@ pub fn new() -> App {
         external_changed: false,
         preview_blocks: Vec::new(),
         current_headings: Vec::new(),
+        current_unlinked: Vec::new(),
+        unlinked_for: None,
         editor_font_size: EDITOR_FONT_DEFAULT,
         current_heading_infos: Vec::new(),
         search_query: String::new(),
@@ -1247,6 +1259,10 @@ fn reindex(app: &mut App) {
             // Prune entries for notes no longer scanned.
             app.parsed_cache.retain(|id, _| seen.contains(id.as_str()));
             app.note_texts = texts;
+            // Texts/backlinks changed: force unlinked recompute on the
+            // next refresh_derived (see unlinked_for cache key).
+            // wave4-cluster6 unlinked-panel zone (own zone).
+            app.unlinked_for = None;
             // Stats once per reindex, right after the index rebuild —
             // never in view()/per frame (`stats()` re-resolves every
             // link; see the `vault_stats` field doc).
@@ -2160,6 +2176,28 @@ fn refresh_derived(app: &mut App) {
     } else {
         parsed.heading_infos
     };
+    // wave4-cluster6 unlinked-panel zone (own zone; runs in refresh_derived, never view()):
+    // Unlinked mentions of the open note. Cost: O(total retained text)
+    // per recompute — but recompute only when the open note changes
+    // (unlinked_for cache key) or reindex invalidated it; this fn itself
+    // runs per keystroke, so the owner check keeps the scan off the
+    // typing path. Never computed in view().
+    match &app.current_id {
+        Some(id) => {
+            if app.note_texts.is_empty() {
+                app.current_unlinked.clear();
+                app.unlinked_for = None;
+            } else if app.unlinked_for.as_deref() != Some(id.as_str()) {
+                app.current_unlinked =
+                    find_unlinked_mentions(id, &app.note_texts, &app.index);
+                app.unlinked_for = Some(id.clone());
+            }
+        }
+        None => {
+            app.current_unlinked.clear();
+            app.unlinked_for = None;
+        }
+    }
 }
 
 /// Best-effort positions for `headings` (titles only) by scanning `text`
@@ -4512,6 +4550,14 @@ fn stats_note_button<'a>(id: &str, label: String) -> iced::widget::Button<'a, Me
         .on_press(Message::OpenFile(id.to_string()))
 }
 
+/// (shown, hidden) split of an unlinked-mentions list under a display
+/// cap: `shown` rows render, `hidden` collapse into one "+N more" row.
+/// wave4-cluster6 unlinked-panel zone (own zone).
+fn visible_unlinked(list: &[String], cap: usize) -> (usize, usize) {
+    let shown = list.len().min(cap);
+    (shown, list.len() - shown)
+}
+
 fn right_inspector(app: &App) -> Element<'_, Message> {
     let current = app.current_id.clone();
 
@@ -4533,6 +4579,21 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
         for id in &backlinks {
             back_col = back_col.push(note_button(id, false));
         }
+    }
+
+    // wave4-cluster6 unlinked-panel zone (own zone): Unlinked mentions
+    // (plain mentions without a link). Decision: section is HIDDEN when
+    // empty to reduce inspector noise (unlike Backlinks, which always
+    // renders its empty state). Rows reuse note_button/OpenFile exactly
+    // like backlinks; the "+N more" row has no expand in MVP.
+    let mut unlinked_col = column![section_header("Unlinked mentions")].spacing(SPACE_8);
+    let (shown, hidden) = visible_unlinked(&app.current_unlinked, UNLINKED_MAX_SHOWN);
+    for id in &app.current_unlinked[..shown] {
+        unlinked_col = unlinked_col.push(note_button(id, false));
+    }
+    if hidden > 0 {
+        unlinked_col =
+            unlinked_col.push(text(format!("+{hidden} more")).size(12).color(TEXT_MUTED));
     }
 
     let mut out_col = column![section_header("Outgoing links")].spacing(SPACE_8);
@@ -4678,8 +4739,12 @@ fn right_inspector(app: &App) -> Element<'_, Message> {
     let mut body_col = iced::widget::Column::new()
         .spacing(SPACE_24)
         .padding(SPACE_16)
-        .push(Element::from(back_col))
-        .push(Element::from(out_col));
+        .push(Element::from(back_col));
+    // wave4-cluster6 unlinked-panel zone (own zone): hidden when empty.
+    if !app.current_unlinked.is_empty() {
+        body_col = body_col.push(Element::from(unlinked_col));
+    }
+    body_col = body_col.push(Element::from(out_col));
     if app.unresolved_total > 0 {
         body_col = body_col.push(Element::from(unresolved_col));
     }
@@ -6364,6 +6429,21 @@ mod tests {
         assert_eq!(jump_target_line(0, 0), 0);
         assert_eq!(jump_target_line(1, 0), 0);
         assert_eq!(jump_target_line(42, 0), 0);
+    }
+
+    // -- unlinked panel (wave4-cluster6 port of d57e393; own zone) --
+    #[test]
+    fn visible_unlinked_caps_and_counts() {
+        let list: Vec<String> = (0..25).map(|i| format!("n{i}.md")).collect();
+        assert_eq!(visible_unlinked(&list, 20), (20, 5));
+        assert_eq!(visible_unlinked(&list, 25), (25, 0));
+        assert_eq!(visible_unlinked(&list, 100), (25, 0));
+    }
+
+    #[test]
+    fn visible_unlinked_empty_and_zero_cap() {
+        assert_eq!(visible_unlinked(&[], 20), (0, 0));
+        assert_eq!(visible_unlinked(&["a.md".to_string()], 0), (0, 1));
     }
 }
 
