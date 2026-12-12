@@ -20,3 +20,4 @@ markdown-index = { path = "../markdown-index" }
 editor-preview = { path = "../editor-preview" }
 graph-view = { path = "../graph-view", features = ["png-export"] }
 switcher = { path = "../switcher" }
+zip = { version = "9", default-features = false, features = ["deflate"] }

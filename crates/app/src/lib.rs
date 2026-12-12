@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::io::{Cursor, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -621,6 +622,7 @@ pub enum Message {
     SaveNow,
     TakeSnapshot,
     RestoreSnapshot(String),
+    BackupZip,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -2490,6 +2492,90 @@ fn create_today_note(vault: &Vault, daily_id: &str) -> std::io::Result<()> {
     let stem = daily_id.strip_suffix(".md").unwrap_or(daily_id);
     let substituted = apply_template_vars(&template, daily_id, stem, now_unix_secs());
     vault.save(&daily_id.to_string(), &substituted)
+}
+
+// ---------------------------------------------------------------------------
+// Vault ZIP backup
+// ---------------------------------------------------------------------------
+
+/// First entry written into every backup archive.
+const BACKUP_MANIFEST_NAME: &str = "_rustanium-manifest.txt";
+
+/// ZIP entry name for a note id: identity. App ids are vault-relative
+/// forward-slash paths (built by the scan join), which is exactly the
+/// ZIP entry form. Pure; unit-tested.
+fn zip_entry_name(id: &str) -> String {
+    id.to_string()
+}
+
+/// Manifest entry content: creation UTC timestamp reusing the daily
+/// helpers already in this file (`ymd_from_days`/`hms_from_secs`), the
+/// vault folder name and the note count. Pure; unit-tested.
+fn manifest_text(vault_name: &str, note_count: usize, unix_secs: u64) -> String {
+    let (y, m, d) = ymd_from_days((unix_secs / 86_400) as i64);
+    let (hh, mm, ss) = hms_from_secs(unix_secs);
+    format!(
+        "Rustanium vault backup\ncreated: {y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02} UTC\nvault: {vault_name}\nnotes: {note_count}\n"
+    )
+}
+
+/// Backup filename stem (no extension): `rustanium-backup-{vault}-{YYYYMMDD-HHMMSS}`
+/// in UTC (same helpers/limitation as the manifest). Pure; unit-tested
+/// via `manifest_text`'s companion assertions.
+fn backup_zip_stem(vault_name: &str, unix_secs: u64) -> String {
+    let (y, m, d) = ymd_from_days((unix_secs / 86_400) as i64);
+    let (hh, mm, ss) = hms_from_secs(unix_secs);
+    format!("rustanium-backup-{vault_name}-{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
+}
+
+/// First free backup path under `parent`: `{stem}.zip`, then
+/// `{stem} {n}.zip` for n = 2..=100; `None` when all 100 exist.
+/// `exists` is injected for pure unit tests (production passes
+/// `Path::exists`). The destination is a *sibling of the vault*
+/// (parent dir), never inside it — see the BackupZip handler.
+fn unique_zip_path(parent: &Path, stem: &str, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let first = parent.join(format!("{stem}.zip"));
+    if !exists(&first) {
+        return Some(first);
+    }
+    for n in 2..=100u32 {
+        let candidate = parent.join(format!("{stem} {n}.zip"));
+        if !exists(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Parent directory of the vault root — the backup destination lives
+/// there as a sibling *file*, never inside the vault (so the watcher /
+/// scan never see it and the archive cannot contain itself). `None`
+/// for a root path like `/`. Pure wrapper; unit-tested.
+fn parent_of_root(root: &Path) -> Option<PathBuf> {
+    root.parent().map(|p| p.to_path_buf())
+}
+
+/// Build the backup archive fully in memory: manifest entry first, then
+/// one Deflated entry per `(entry_name, bytes)`. Building before any
+/// filesystem write is what guarantees "no partial zip on failure" in
+/// the handler. API (docs.rs zip 9.9): `ZipWriter::new`, `start_file`,
+/// `Write::write_all`, `finish` -> writer, `into_inner` -> bytes.
+fn build_backup_zip(
+    manifest: &str,
+    entries: &[(String, Vec<u8>)],
+) -> Result<Vec<u8>, zip::result::ZipError> {
+    let cursor = Cursor::new(Vec::new());
+    let mut writer = zip::ZipWriter::new(cursor);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    writer.start_file(BACKUP_MANIFEST_NAME, options)?;
+    writer.write_all(manifest.as_bytes())?;
+    for (name, bytes) in entries {
+        writer.start_file(name.as_str(), options)?;
+        writer.write_all(bytes)?;
+    }
+    let cursor = writer.finish()?;
+    Ok(cursor.into_inner())
 }
 
 /// Approximate menu (width, height) in points, for clamping.
@@ -4967,6 +5053,82 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 save_current(app);
             }
         }
+        Message::BackupZip => {
+            // Save-first guard mirrors open_note/RenameCurrent: a dirty
+            // buffer must reach disk before its bytes are read back for
+            // the archive; abort (status already set by save_current)
+            // when that save fails.
+            if app.dirty && !save_current(app) {
+                // Aborted: backup would otherwise archive stale disk bytes.
+            } else if let Some(vault) = app.vault.clone() {
+                let vault_name = vault
+                    .root()
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "vault".to_string());
+                match parent_of_root(vault.root()) {
+                    None => {
+                        app.status = "backup failed: vault has no parent directory".to_string()
+                    }
+                    Some(parent) => {
+                        // Collect entry bytes first; any read failure aborts
+                        // the whole backup before anything is written.
+                        let ids = app.files.clone();
+                        let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(ids.len());
+                        let mut failed: Option<String> = None;
+                        for id in &ids {
+                            match vault.load(id) {
+                                Ok(text) => entries.push((zip_entry_name(id), text.into_bytes())),
+                                Err(e) => {
+                                    failed = Some(format!("backup failed: {id}: {e}"));
+                                    break;
+                                }
+                            }
+                        }
+                        match failed {
+                            Some(status) => app.status = status,
+                            None => {
+                                let secs = now_unix_secs();
+                                let manifest =
+                                    manifest_text(&vault_name, entries.len(), secs);
+                                match build_backup_zip(&manifest, &entries) {
+                                    Ok(bytes) => {
+                                        let stem = backup_zip_stem(&vault_name, secs);
+                                        match unique_zip_path(&parent, &stem, |p| p.exists()) {
+                                            Some(dest) => {
+                                                let dest_name = dest
+                                                    .file_name()
+                                                    .map(|s| s.to_string_lossy().into_owned())
+                                                    .unwrap_or_default();
+                                                match std::fs::write(&dest, &bytes) {
+                                                    Ok(()) => {
+                                                        app.status = format!(
+                                                            "backup saved: {dest_name} ({} notes)",
+                                                            entries.len()
+                                                        )
+                                                    }
+                                                    Err(e) => {
+                                                        app.status = format!("backup failed: {e}")
+                                                    }
+                                                }
+                                            }
+                                            None => {
+                                                app.status =
+                                                    "backup failed: backup file already exists"
+                                                        .to_string()
+                                            }
+                                        }
+                                    }
+                                    Err(e) => app.status = format!("backup failed: {e}"),
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                app.status = "backup failed: no vault open".to_string();
+            }
+        }
         Message::ZoomIn => {
             // Global app-level zoom like the other Ctrl arms (ungated in
             // `update`; see `subscription`): it changes no focus and no
@@ -7438,6 +7600,12 @@ fn status_bar(app: &App) -> Element<'_, Message> {
 
     let mut bar = row![
         ui_text(vault_name).size(12).color(TEXT_MUTED),
+        // Backup button (no keyboard shortcut in MVP — Ctrl+B /
+        // Ctrl+Shift+B are taken by the panel toggles). `ghost_button`
+        // on this base is the theme-styled helper (`ui_text` +
+        // `theme::nav_button_style`), matching the Shortcuts button
+        // at the other end of this bar.
+        ghost_button("Backup ZIP", false, Some(Message::BackupZip)),
         ui_text(format!("{} notes", app.files.len()))
             .size(12)
             .color(TEXT_MUTED),
@@ -9048,6 +9216,73 @@ mod tests {
     fn merge_zero_caps() {
         // Caps honored even at zero (defensive; production callers pass 8/8).
         assert!(merge_results(vec!["a.md".into()], vec![hit("a.md", 1, "x")], 0, 0).is_empty());
+    }
+
+    // -- vault ZIP backup helpers -------------------------------------------
+    //
+    // Pure naming/manifest/destination logic only. Archive byte validity
+    // (zip crate round-trip) and the handler's file IO are not covered
+    // here — manual QA via `unzip -l` after integrator build.
+
+    #[test]
+    fn backup_zip_entry_name_is_identity() {
+        assert_eq!(zip_entry_name("folder/Only Note.md"), "folder/Only Note.md");
+        assert_eq!(zip_entry_name("Emoji 🚀 Launch.md"), "Emoji 🚀 Launch.md");
+        assert_eq!(zip_entry_name("日本語 ノート.md"), "日本語 ノート.md");
+        assert_eq!(zip_entry_name("a/b/c.md"), "a/b/c.md");
+    }
+
+    #[test]
+    fn backup_zip_manifest_and_stem_known_timestamp() {
+        // 1_796_864_461 = 2026-12-10 01:01:01 UTC (day 20797 + 3661s).
+        let secs = 1_796_864_461;
+        assert_eq!(
+            manifest_text("MyVault", 3, secs),
+            "Rustanium vault backup\ncreated: 2026-12-10 01:01:01 UTC\nvault: MyVault\nnotes: 3\n"
+        );
+        assert_eq!(
+            backup_zip_stem("MyVault", secs),
+            "rustanium-backup-MyVault-20261210-010101"
+        );
+        // Epoch corner.
+        assert_eq!(
+            manifest_text("v", 0, 0),
+            "Rustanium vault backup\ncreated: 1970-01-01 00:00:00 UTC\nvault: v\nnotes: 0\n"
+        );
+    }
+
+    #[test]
+    fn backup_zip_unique_path_free_suffix_and_exhausted() {
+        let parent = Path::new("/tmp/parent");
+        let stem = "rustanium-backup-vault-20261210-010101";
+        let taken: HashSet<PathBuf> = HashSet::new();
+        assert_eq!(
+            unique_zip_path(parent, stem, |p| taken.contains(p)),
+            Some(parent.join(format!("{stem}.zip")))
+        );
+        let mut taken: HashSet<PathBuf> = HashSet::new();
+        taken.insert(parent.join(format!("{stem}.zip")));
+        assert_eq!(
+            unique_zip_path(parent, stem, |p| taken.contains(p)),
+            Some(parent.join(format!("{stem} 2.zip")))
+        );
+        for n in 2..=100u32 {
+            taken.insert(parent.join(format!("{stem} {n}.zip")));
+        }
+        assert_eq!(unique_zip_path(parent, stem, |p| taken.contains(p)), None);
+    }
+
+    #[test]
+    fn backup_zip_parent_of_root_cases() {
+        assert_eq!(
+            parent_of_root(Path::new("/home/user/Documents/MyVault")),
+            Some(PathBuf::from("/home/user/Documents"))
+        );
+        assert_eq!(parent_of_root(Path::new("/")), None);
+        assert_eq!(
+            parent_of_root(Path::new("/MyVault")),
+            Some(PathBuf::from("/"))
+        );
     }
 
     #[test]
