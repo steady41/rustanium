@@ -255,6 +255,20 @@ pub fn rewrite_links(text: &str, old: &NoteId, new: &NoteId) -> String {
         new_path,
         new_stem: &new_stem,
     };
+    // Fast path (PERF.md finding (10) sub-step): a match requires the
+    // target, stripped of any `.md` suffix, to equal `old_path` or
+    // `old_stem` verbatim (`match_form`), and the stripped target is a
+    // prefix subslice of a subslice of `text` — so any text that could
+    // match must contain one of the two as a substring. Notes
+    // mentioning neither skip the whole-vault-sized output buffer and
+    // the per-line rewrite allocations (rename loads every note; most
+    // mention no link to `old`). False positives (prose mentions, code
+    // spans) fall through to the full rewrite unchanged, and an empty
+    // `old_stem` makes `contains` trivially true, so that case falls
+    // through too. Matching semantics are untouched.
+    if !text.contains(old_path) && !text.contains(old_stem.as_str()) {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     let mut in_fence = false;
     // split_inclusive keeps each chunk's `\n`; peel `\r\n`/`\n` off so line
@@ -2235,6 +2249,17 @@ mod tests {
         let new_id = "folder/new.md".to_string();
         let text = "[[other]] [[folder/other]] [x](other.md) plain old [[oldish]] [[#H]]";
         assert_eq!(rewrite_links(text, &old_id, &new_id), text);
+        // Substring-gate fast path: neither the old path nor its stem
+        // appears anywhere, so the text returns byte-identical without
+        // the per-line rewrite.
+        let absent = "[[other]] [x](other.md) plain prose";
+        assert_eq!(rewrite_links(absent, &old_id, &new_id), absent);
+        // An uppercase `.MD` target still contains the old path prefix
+        // (gate passes) and rewrites with the suffix casing preserved.
+        assert_eq!(
+            rewrite_links("[x](folder/old.MD)", &old_id, &new_id),
+            "[x](folder/new.MD)"
+        );
     }
 
     #[test]

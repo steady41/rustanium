@@ -80,6 +80,38 @@ pub fn should_open(press_pos: (f32, f32), release_pos: (f32, f32), threshold: f3
     dx * dx + dy * dy < threshold * threshold
 }
 
+/// Pure draw-culling test for an edge segment (PERF.md finding (f)
+/// step 2): true iff the segment's bounding box, expanded by
+/// `half_width` on every side (the stroke half-width, so line caps
+/// stay covered), intersects the canvas-local rectangle
+/// `[0, width] x [0, height]`. Frame coordinates are canvas-local
+/// (the widget's `draw` runs translated by `bounds.x/y`), so that
+/// rectangle is exactly the widget's visible area. Both endpoints may
+/// be outside while the segment crosses the canvas — the bbox test
+/// keeps those. Boundary contact counts as visible (strict
+/// inequalities). Purely draw-side: physics and hit-testing are
+/// untouched, so culling cannot change the simulation.
+pub fn segment_visible(a: Point, b: Point, width: f32, height: f32, half_width: f32) -> bool {
+    let min_x = a.x.min(b.x) - half_width;
+    let max_x = a.x.max(b.x) + half_width;
+    let min_y = a.y.min(b.y) - half_width;
+    let max_y = a.y.max(b.y) + half_width;
+    !(max_x < 0.0 || min_x > width || max_y < 0.0 || min_y > height)
+}
+
+/// Pure draw-culling test for a node disc (PERF.md finding (f) step 2):
+/// true iff the disc of `radius` around `center` intersects the
+/// canvas-local rectangle `[0, width] x [0, height]` (see
+/// [`segment_visible`] for the coordinate convention). Tangent discs
+/// count as visible. Callers pass the disc's full outer radius (for
+/// the active ring: path radius + half the ring stroke width).
+pub fn disc_visible(center: Point, radius: f32, width: f32, height: f32) -> bool {
+    !(center.x + radius < 0.0
+        || center.x - radius > width
+        || center.y + radius < 0.0
+        || center.y - radius > height)
+}
+
 /// World→screen transform: `screen = world * scale + offset`, both in
 /// canvas-relative pixels. Copyable snapshot policy owned by the app;
 /// the canvas only reads it.
@@ -426,8 +458,15 @@ where
         };
         for &(a, b) in &self.data.edges {
             if let (Some(&pa), Some(&pb)) = (positions.get(a), positions.get(b)) {
-                let line = Path::line(self.screen(pa), self.screen(pb));
-                frame.stroke(&line, edge_stroke);
+                let sa = self.screen(pa);
+                let sb = self.screen(pb);
+                // Draw culling (finding (f) step 2): skip building the
+                // path when the segment's bbox (expanded by the stroke
+                // half-width) misses the canvas entirely. Invisible
+                // either way; labels below are NOT culled (see there).
+                if segment_visible(sa, sb, bounds.width, bounds.height, edge_stroke.width * 0.5) {
+                    frame.stroke(&Path::line(sa, sb), edge_stroke);
+                }
             }
         }
 
@@ -436,17 +475,20 @@ where
             let center = self.screen(p);
             let r = node_radius(self.degrees.get(i).copied().unwrap_or(0));
             let active = state.hovered == Some(i) || state.dragging == Some(i);
-            let color = if active {
-                Color::from_rgb(
-                    NODE_FILL_ACTIVE_RGB.0,
-                    NODE_FILL_ACTIVE_RGB.1,
-                    NODE_FILL_ACTIVE_RGB.2,
-                )
-            } else {
-                Color::from_rgb(NODE_FILL_RGB.0, NODE_FILL_RGB.1, NODE_FILL_RGB.2)
-            };
-            frame.fill(&Path::circle(center, r), color);
-            if active {
+            if disc_visible(center, r, bounds.width, bounds.height) {
+                let color = if active {
+                    Color::from_rgb(
+                        NODE_FILL_ACTIVE_RGB.0,
+                        NODE_FILL_ACTIVE_RGB.1,
+                        NODE_FILL_ACTIVE_RGB.2,
+                    )
+                } else {
+                    Color::from_rgb(NODE_FILL_RGB.0, NODE_FILL_RGB.1, NODE_FILL_RGB.2)
+                };
+                frame.fill(&Path::circle(center, r), color);
+            }
+            // Ring outer radius = path radius (r + 3.0) + half stroke (0.75).
+            if active && disc_visible(center, r + 3.0 + 0.75, bounds.width, bounds.height) {
                 let ring = Path::circle(center, r + 3.0);
                 frame.stroke(
                     &ring,
@@ -460,6 +502,10 @@ where
         }
 
         // Labels last (on top), LOD-gated: zoomed in OR hub OR hovered/dragged.
+        // Deliberately NOT culled by the tests above: label text extends
+        // right of the node centre (see `position` below), so a
+        // centre-based test could clip labels entering from the left
+        // edge or belonging to a just-offscreen hovered node.
         for (i, node) in self.data.nodes.iter().enumerate() {
             let degree = self.degrees.get(i).copied().unwrap_or(0);
             let show = self.viewport.scale >= LABEL_ZOOM
@@ -628,5 +674,85 @@ mod tests {
         assert_eq!(canvas.hit(Point::new(0.0, 0.0)), Some(0));
         assert_eq!(canvas.hit(Point::new(9.0, 0.0)), Some(0)); // within 4 + 6
         assert_eq!(canvas.hit(Point::new(11.0, 0.0)), None); // outside 4 + 6
+    }
+
+    // -- draw culling (`segment_visible` / `disc_visible`) ------------------
+    //
+    // Canvas-local visible rectangle is [0, 400] x [0, 300] in these
+    // tests. The predicates are pure; the `draw` wiring itself needs a
+    // running iced renderer (same limitation as the hit routing above).
+
+    #[test]
+    fn segment_visible_outside_and_crossing() {
+        // Fully left of / below the canvas (half-width 0.5).
+        assert!(!segment_visible(
+            Point::new(-50.0, 10.0),
+            Point::new(-10.0, 20.0),
+            400.0,
+            300.0,
+            0.5
+        ));
+        assert!(!segment_visible(
+            Point::new(10.0, 310.0),
+            Point::new(20.0, 400.0),
+            400.0,
+            300.0,
+            0.5
+        ));
+        // Both endpoints outside, but the segment crosses the canvas:
+        // its bbox overlaps, so it must stay visible.
+        assert!(segment_visible(
+            Point::new(-50.0, -50.0),
+            Point::new(450.0, 350.0),
+            400.0,
+            300.0,
+            0.5
+        ));
+        // Fully inside.
+        assert!(segment_visible(
+            Point::new(10.0, 10.0),
+            Point::new(20.0, 20.0),
+            400.0,
+            300.0,
+            0.5
+        ));
+    }
+
+    #[test]
+    fn segment_visible_half_width_and_boundary() {
+        // Endpoint 0.4px inside the left edge's half-width band: visible.
+        assert!(segment_visible(
+            Point::new(-20.0, 10.0),
+            Point::new(-0.4, 10.0),
+            400.0,
+            300.0,
+            0.5
+        ));
+        // 0.6px past the edge: outside the expanded bbox.
+        assert!(!segment_visible(
+            Point::new(-20.0, 10.0),
+            Point::new(-0.6, 10.0),
+            400.0,
+            300.0,
+            0.5
+        ));
+        // Tangent (max_x + half_width == 0) counts as visible.
+        assert!(segment_visible(
+            Point::new(-20.0, 10.0),
+            Point::new(-0.5, 10.0),
+            400.0,
+            300.0,
+            0.5
+        ));
+    }
+
+    #[test]
+    fn disc_visible_radius_and_boundary() {
+        assert!(disc_visible(Point::new(-3.0, 10.0), 4.0, 400.0, 300.0));
+        assert!(!disc_visible(Point::new(-5.0, 10.0), 4.0, 400.0, 300.0));
+        // Tangent (centre.x + radius == 0) counts as visible.
+        assert!(disc_visible(Point::new(-4.0, 10.0), 4.0, 400.0, 300.0));
+        assert!(!disc_visible(Point::new(410.0, 10.0), 4.0, 400.0, 300.0));
+        assert!(disc_visible(Point::new(200.0, 150.0), 4.0, 400.0, 300.0));
     }
 }
